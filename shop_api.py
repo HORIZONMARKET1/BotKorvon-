@@ -1,0 +1,1130 @@
+# -*- coding: utf-8 -*-
+"""
+KORVON.SHOP — API магазина внутри бота (клиенты и заказы БЕЗ Firebase).
+
+• Регистрация клиента через Telegram Mini App: аккаунт привязывается к telegram_id (подпись initData проверяется по токену бота).
+• Заказы: клиент оформляет в мини-аппе → бот пишет клиенту «принят, ожидание» → админу уходит карточка с фото товаров
+  и кнопкой «Принят» → «Отправлено» → клиент нажимает «Получил / Не получил».
+• Хранение: SQLite на диске бота + резервная копия в ПРИВАТНЫЙ репозиторий GitHub (data/users.json, data/orders-ГГГГ-ММ.json).
+  Если диск хостинга очистился, при старте всё восстанавливается из GitHub.
+• Каталог, цены и остатки берутся из catalog_sync (GitHub). Цены клиента НЕ принимаются на веру — считаются здесь.
+
+Переменные окружения:
+  SHOP_REPO    приватный репозиторий для данных: owner/repo   (ОБЯЗАТЕЛЬНО для резервной копии; репозиторий должен быть private)
+  SHOP_TOKEN   токен GitHub с правом Contents: Read and write на SHOP_REPO (если не задан — берётся GH_TOKEN)
+  SHOP_BRANCH  ветка (по умолчанию main)
+  DATA_DIR     папка для базы (по умолчанию ./data рядом с ботом; на хостинге укажите постоянный том)
+"""
+import base64, hashlib, hmac, json, logging, os, re, sqlite3, threading, time, urllib.parse
+from datetime import datetime, timedelta, timezone
+
+import requests
+
+log = logging.getLogger("shop")
+HERE = os.path.dirname(os.path.abspath(__file__))
+TZ = timezone(timedelta(hours=5))  # Таджикистан
+
+_FILE = {}
+try:
+    with open(os.path.join(HERE, "catalog_config.json"), encoding="utf-8") as _f:
+        _FILE = json.load(_f)
+except Exception:
+    pass
+
+
+def _c(name, default=""):
+    return str(os.environ.get(name) or _FILE.get(name) or default).strip()
+
+
+SHOP_REPO = _c("SHOP_REPO")
+SHOP_TOKEN = _c("SHOP_TOKEN") or _c("GH_TOKEN")
+SHOP_BRANCH = _c("SHOP_BRANCH", "main")
+DATA_DIR = _c("DATA_DIR") or os.path.join(HERE, "data")
+BACKUP_EVERY = 30       # сек: изменения копируются в GitHub не чаще
+INITDATA_MAX_AGE = 3 * 86400
+TOKEN_TTL = 30 * 86400
+CUR = os.environ.get("CURRENCY", "TJS")
+
+ST_NEW, ST_ACC, ST_SENT, ST_DONE, ST_NOGOT, ST_CANCEL = "new", "accepted", "shipped", "done", "not_received", "canceled"
+ST_NAME = {ST_NEW: "⏳ Ожидание подтверждения", ST_ACC: "✅ Принят, собираем заказ", ST_SENT: "🚚 Товар в пути",
+           ST_DONE: "🎉 Получен, заказ закрыт", ST_NOGOT: "⚠️ Клиент не получил товар", ST_CANCEL: "❌ Отменён"}
+
+_L = threading.RLock()
+_conn = None
+_X = {}                     # зависимости от бота: tg, say, esc, admin_ids, token, notify, db
+_DIRTY = set()
+_SHA = {}
+_ST = {"ok_at": 0, "err": "", "commits": 0, "private": None, "restored": 0}
+_SELLER_CHAT = {}
+_RATE = {}
+
+
+# ═════════════════════════ хранилище ═════════════════════════
+def _open():
+    global _conn
+    os.makedirs(DATA_DIR, exist_ok=True)
+    _conn = sqlite3.connect(os.path.join(DATA_DIR, "shop.db"), check_same_thread=False, timeout=30)
+    _conn.row_factory = sqlite3.Row
+    _conn.executescript("""
+    CREATE TABLE IF NOT EXISTS users(tg_id INTEGER PRIMARY KEY, login TEXT UNIQUE COLLATE NOCASE, salt TEXT, ph TEXT,
+        fio TEXT, phone TEXT, address TEXT, tg_name TEXT, username TEXT, created INTEGER, updated INTEGER);
+    CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY, tg_id INTEGER, status TEXT, created INTEGER, updated INTEGER, data TEXT);
+    CREATE INDEX IF NOT EXISTS ix_orders_tg ON orders(tg_id);
+    CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+    """)
+    _conn.commit()
+
+
+def _q(sql, args=(), one=False, commit=False):
+    with _L:
+        cur = _conn.execute(sql, args)
+        if commit:
+            _conn.commit()
+        return (cur.fetchone() if one else cur.fetchall()) if not commit else cur
+
+
+def _month(ts):
+    return datetime.fromtimestamp(ts, TZ).strftime("%Y-%m")
+
+
+def _next_seq():
+    with _L:
+        r = _q("SELECT v FROM meta WHERE k='seq'", one=True)
+        n = int(r["v"]) + 1 if r else 1001
+        _q("INSERT OR REPLACE INTO meta(k,v) VALUES('seq',?)", (str(n),), commit=True)
+        _DIRTY.add("meta")
+        return n
+
+
+def _row_user(r):
+    return None if not r else dict(r)
+
+
+def user_by_tg(tg_id):
+    return _row_user(_q("SELECT * FROM users WHERE tg_id=?", (tg_id,), one=True))
+
+
+def user_by_login(login):
+    return _row_user(_q("SELECT * FROM users WHERE login=?", (login,), one=True))
+
+
+def _public_user(u):
+    return {"tg_id": u["tg_id"], "docId": "tg%s" % u["tg_id"], "login": u["login"], "fio": u["fio"] or u["tg_name"] or "",
+            "phone": u["phone"] or "", "fullPhone": u["phone"] or "", "address": u["address"] or "", "role": "client",
+            "username": u["username"] or "", "bonusBalance": 0, "viaApi": True}
+
+
+def _hash(pw, salt):
+    return hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), 120000).hex()
+
+
+def get_order(oid):
+    r = _q("SELECT * FROM orders WHERE id=?", (str(oid),), one=True)
+    if not r:
+        return None
+    o = json.loads(r["data"])
+    o["id"], o["tg_id"], o["status"], o["created"], o["updated"] = r["id"], r["tg_id"], r["status"], r["created"], r["updated"]
+    return o
+
+
+def save_order(o, new=False):
+    data = {k: v for k, v in o.items() if k not in ("id", "tg_id", "status", "created", "updated")}
+    now = int(time.time())
+    o["updated"] = now
+    with _L:
+        if new:
+            _q("INSERT INTO orders(id,tg_id,status,created,updated,data) VALUES(?,?,?,?,?,?)",
+               (o["id"], o["tg_id"], o["status"], o["created"], now, json.dumps(data, ensure_ascii=False)), commit=True)
+        else:
+            _q("UPDATE orders SET status=?, updated=?, data=? WHERE id=?",
+               (o["status"], now, json.dumps(data, ensure_ascii=False), o["id"]), commit=True)
+        _DIRTY.add("orders:" + _month(o["created"]))
+
+
+# ═════════════════════════ подпись Telegram и сессии ═════════════════════════
+def _secret():
+    return hashlib.sha256(b"korvon-shop-session:" + _X["token"].encode()).digest()
+
+
+def make_token(tg_id):
+    exp = int(time.time()) + TOKEN_TTL
+    pay = "%s.%s" % (tg_id, exp)
+    return pay + "." + hmac.new(_secret(), pay.encode(), hashlib.sha256).hexdigest()[:40]
+
+
+def check_token(tok):
+    try:
+        tg_id, exp, sig = tok.split(".")
+        pay = "%s.%s" % (tg_id, exp)
+        if not hmac.compare_digest(sig, hmac.new(_secret(), pay.encode(), hashlib.sha256).hexdigest()[:40]):
+            return None
+        return int(tg_id) if int(exp) > time.time() else None
+    except Exception:
+        return None
+
+
+def parse_init(init):
+    """Проверяет подпись Telegram Mini App. Возвращает dict пользователя Telegram или None."""
+    try:
+        d = dict(urllib.parse.parse_qsl(init or "", keep_blank_values=True))
+        h = d.pop("hash", None)
+        chk = "\n".join("%s=%s" % (k, d[k]) for k in sorted(d))
+        key = hmac.new(b"WebAppData", _X["token"].encode(), hashlib.sha256).digest()
+        if not h or not hmac.compare_digest(hmac.new(key, chk.encode(), hashlib.sha256).hexdigest(), h):
+            return None
+        if time.time() - int(d.get("auth_date", 0)) > INITDATA_MAX_AGE:
+            return None
+        return json.loads(d["user"])
+    except Exception:
+        return None
+
+
+def _auth(headers):
+    """(tg_user | None, tg_id | None). tg_user есть только при входе из Telegram."""
+    a = headers.get("Authorization", "") or ""
+    if a.startswith("tma "):
+        u = parse_init(a[4:])
+        return (u, u["id"]) if u else (None, None)
+    if a.startswith("Bearer "):
+        return None, check_token(a[7:])
+    return None, None
+
+
+def _limited(key, n, per):
+    now = time.time()
+    arr = [t for t in _RATE.get(key, []) if now - t < per]
+    if len(arr) >= n:
+        _RATE[key] = arr
+        return True
+    arr.append(now)
+    _RATE[key] = arr
+    return False
+
+
+# ═════════════════════════ Telegram ═════════════════════════
+def _tg(method, **p):
+    return _X["tg"](method, **p)
+
+
+def _say(chat, text, markup=None):
+    kw = {"reply_markup": markup} if markup else {}
+    return _X["say"](chat, text, **kw)
+
+
+def _kb(rows):
+    return {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in row] for row in rows]} if rows else None
+
+
+def _money(n):
+    try:
+        return ("%.2f" % float(n)).rstrip("0").rstrip(".") + " " + CUR
+    except Exception:
+        return "%s %s" % (n, CUR)
+
+
+def _items_text(o):
+    esc = _X["esc"]
+    lines = []
+    for it in o["items"]:
+        var = ", ".join(x for x in (("размер " + it["size"]) if it.get("size") else "", ("цвет " + it["color"]) if it.get("color") else "") if x)
+        lines.append("• %s%s ×%s — %s" % (esc(it["name"]), (" (%s)" % esc(var)) if var else "", it["qty"], _money(it["price"] * it["qty"])))
+    return "\n".join(lines)
+
+
+def client_text(o):
+    esc = _X["esc"]
+    st = o["status"]
+    head = {ST_NEW: "✅ <b>Ваш заказ №%s принят.</b>\nСтатус: ⏳ ожидание подтверждения",
+            ST_ACC: "✅ <b>Ваш заказ №%s принят!</b>\nМы уже собираем ваш заказ",
+            ST_SENT: "🚚 <b>Заказ №%s: ваш товар в дороге.</b>\nКогда получите — нажмите «Получил»",
+            ST_DONE: "🎉 <b>Заказ №%s получен.</b>\nСпасибо за покупку в KORVON.SHOP!",
+            ST_NOGOT: "⚠️ <b>Заказ №%s: вы отметили, что товар не получен.</b>\nМы уже связываемся с вами",
+            ST_CANCEL: "❌ <b>Заказ №%s отменён.</b>%s"}[st]
+    head = head % ((o["id"], "\n" + esc(o.get("cancelReason") or "")) if st == ST_CANCEL else (o["id"],))
+    return "%s\n\n%s\n\n💰 Итого: <b>%s</b>\n📍 %s" % (head, _items_text(o), _money(o["total"]),
+                                                       esc(o.get("address") or ("Самовывоз" if o.get("receive") == "pickup" else "—")))
+
+
+def client_markup(o):
+    if o["status"] in (ST_SENT, ST_NOGOT):
+        return _kb([[("✅ Получил", "so:got:%s" % o["id"]), ("❌ Не получил", "so:nog:%s" % o["id"])]])
+    if o["status"] == ST_NEW:
+        return _kb([[("Отменить заказ", "so:ccl:%s" % o["id"])]])
+    return None
+
+
+def admin_text(o):
+    esc = _X["esc"]
+    recv = "🏬 Самовывоз" if o.get("receive") == "pickup" else "🛵 Доставка"
+    t = ("🛍 <b>Заказ №%s</b>\n👤 %s\n📞 %s\n📍 %s\n%s\n" % (o["id"], esc(o["name"]), esc(o["phone"]), esc(o.get("address") or "—"), recv))
+    if o.get("note"):
+        t += "💬 %s\n" % esc(o["note"])
+    t += "🕒 %s\n\n%s\n\n💰 Итого: <b>%s</b>\n\nСтатус: <b>%s</b>" % (
+        datetime.fromtimestamp(o["created"], TZ).strftime("%d.%m.%Y %H:%M"), _items_text(o), _money(o["total"]), ST_NAME[o["status"]])
+    return t
+
+
+def admin_markup(o):
+    i = o["id"]
+    if o["status"] == ST_NEW:
+        return _kb([[("✅ Принят", "so:acc:%s" % i), ("❌ Отменить", "so:adc:%s" % i)]])
+    if o["status"] == ST_ACC:
+        return _kb([[("🚚 Отправлено", "so:snt:%s" % i), ("❌ Отменить", "so:adc:%s" % i)]])
+    if o["status"] == ST_NOGOT:
+        return _kb([[("🚚 Отправлено снова", "so:snt:%s" % i)]])
+    return None
+
+
+def _photo_bytes(it):
+    try:
+        import catalog_sync
+        img = it.get("img")
+        if isinstance(img, str) and img.startswith("catalog/img/"):
+            return catalog_sync.read_repo_file(img)
+        if isinstance(img, str) and img.startswith("data:") and "," in img:
+            return base64.b64decode(img.split(",", 1)[1])
+    except Exception:
+        log.exception("photo")
+    return None
+
+
+def _send_album(chat, o):
+    photos = []
+    for it in o["items"][:10]:
+        b = _photo_bytes(it)
+        if b:
+            photos.append((it, b))
+    if not photos:
+        return
+    try:
+        media, files = [], {}
+        for i, (it, b) in enumerate(photos):
+            media.append({"type": "photo", "media": "attach://f%d" % i,
+                          "caption": ("%s ×%s — %s" % (it["name"], it["qty"], _money(it["price"])))[:200]})
+            files["f%d" % i] = ("p%d.jpg" % i, b)
+        if len(photos) == 1:
+            requests.post("https://api.telegram.org/bot%s/sendPhoto" % _X["token"],
+                          data={"chat_id": chat, "caption": media[0]["caption"]}, files={"photo": files["f0"]}, timeout=60)
+        else:
+            requests.post("https://api.telegram.org/bot%s/sendMediaGroup" % _X["token"],
+                          data={"chat_id": chat, "media": json.dumps(media, ensure_ascii=False)}, files=files, timeout=90)
+    except Exception as e:
+        log.warning("album: %s", e)
+
+
+def seller_chats(o):
+    """{chat_id: все_ли_товары_этого_продавца}. Чат продавца берём из users/<id>.telegramChatId (кэш 10 мин)."""
+    res = {}
+    db = _X.get("db")
+    if not db:
+        return res
+    by = {}
+    for it in o["items"]:
+        sid = it.get("sellerId")
+        if sid and sid != "admin":
+            by.setdefault(sid, 0)
+            by[sid] += 1
+    for sid, cnt in by.items():
+        c = _SELLER_CHAT.get(sid)
+        if not c or time.time() - c[0] > 600:
+            chat = None
+            try:
+                d = db.collection("users").document(sid).get()
+                v = (d.to_dict() or {}).get("telegramChatId") if d.exists else None
+                chat = int(v) if v else None
+            except Exception:
+                log.exception("seller chat")
+            c = _SELLER_CHAT[sid] = (time.time(), chat)
+        if c[1]:
+            res[c[1]] = (cnt == len(o["items"]))
+    return res
+
+
+def _recipients(o):
+    """chat_id -> может ли управлять (кнопки)."""
+    r = {a: True for a in _X["admin_ids"]()}
+    for chat, full in seller_chats(o).items():
+        r.setdefault(chat, full)
+    return r
+
+
+def _can_manage(chat, o):
+    return bool(_recipients(o).get(chat))
+
+
+def _refresh_client(o, resend=True):
+    """Один актуальный статус у клиента: старое сообщение удаляем, присылаем новое (приходит уведомление)."""
+    cm = o.get("clientMsg")
+    if cm and resend:
+        _tg("deleteMessage", chat_id=o["tg_id"], message_id=cm)
+    kw = {"reply_markup": client_markup(o)} if client_markup(o) else {}
+    r = _X["say"](o["tg_id"], client_text(o), **kw)
+    o["clientMsg"] = (r or {}).get("message_id") if r else None
+    return bool(r)
+
+
+def _refresh_admins(o):
+    msgs = o.setdefault("adminMsgs", {})
+    for chat, mid in list(msgs.items()):
+        mk = admin_markup(o) if _can_manage(int(chat), o) else None
+        _tg("editMessageText", chat_id=int(chat), message_id=mid, text=admin_text(o), parse_mode="HTML",
+            disable_web_page_preview=True, reply_markup=mk or {"inline_keyboard": []})
+
+
+def _notify_new(o):
+    rec = _recipients(o)
+    msgs = o.setdefault("adminMsgs", {})
+    for chat, manage in rec.items():
+        _send_album(chat, o)
+        mk = admin_markup(o) if manage else None
+        kw = {"reply_markup": mk} if mk else {}
+        r = _X["say"](chat, admin_text(o), **kw)
+        if r:
+            msgs[str(chat)] = r["message_id"]
+
+
+# ═════════════════════════ заказы: действия ═════════════════════════
+def _stock(o, sign):
+    try:
+        import catalog_sync
+        day = datetime.fromtimestamp(o["created"], TZ).strftime("%Y-%m-%d")
+        for it in o["items"]:
+            catalog_sync.apply_stock(it["productId"], sign * int(it["qty"]), day)
+    except Exception:
+        log.exception("stock")
+
+
+def _price(p, size):
+    sp = p.get("sizePrices")
+    if size and isinstance(sp, dict) and sp.get(size) not in (None, "", 0):
+        return float(sp[size])
+    return float(p.get("price") or 0)
+
+
+def create_order(tg_id, body):
+    import catalog_sync
+    u = user_by_tg(tg_id)
+    if not u:
+        return 403, {"ok": False, "error": "Сначала зарегистрируйтесь"}
+    raw = body.get("items") or []
+    if not isinstance(raw, list) or not raw or len(raw) > 40:
+        return 400, {"ok": False, "error": "Корзина пуста"}
+    items, need = [], {}
+    for r in raw:
+        p = catalog_sync.get_product(str(r.get("productId")))
+        qty = int(r.get("qty") or 0)
+        if not p or qty < 1 or qty > 99 or p.get("active") is False or p.get("hidden"):
+            return 400, {"ok": False, "error": "Товар недоступен: %s" % (p.get("name") if p else r.get("productId"))}
+        size, color = (r.get("size") or None), (r.get("color") or None)
+        if size and p.get("sizes") and size not in p["sizes"]:
+            size = None
+        if color and p.get("colors") and color not in p["colors"]:
+            color = None
+        pid = str(r["productId"])
+        need[pid] = need.get(pid, 0) + qty
+        img = (p.get("images") or [None])[0]
+        items.append({"productId": pid, "name": p.get("name") or pid, "price": _price(p, size), "qty": qty, "size": size,
+                      "color": color, "sellerId": p.get("sellerId") or "admin", "img": img if isinstance(img, str) else None})
+    for pid, q in need.items():
+        p = catalog_sync.get_product(pid)
+        if p.get("stockQty") is not None and int(p.get("stockQty") or 0) < q:
+            return 409, {"ok": False, "error": "Недостаточно товара: %s (доступно %s)" % (p.get("name"), int(p.get("stockQty") or 0))}
+    name = (body.get("name") or u["fio"] or "").strip()[:80]
+    phone = (body.get("phone") or u["phone"] or "").strip()[:30]
+    receive = "pickup" if body.get("receive") == "pickup" else "delivery"
+    address = (body.get("address") or u["address"] or "").strip()[:300]
+    if not name or not phone or (receive == "delivery" and not address):
+        return 400, {"ok": False, "error": "Укажите имя, телефон и адрес доставки"}
+    total = round(sum(i["price"] * i["qty"] for i in items), 2)
+    now = int(time.time())
+    o = {"id": str(_next_seq()), "tg_id": tg_id, "status": ST_NEW, "created": now, "items": items, "total": total, "name": name,
+         "phone": phone, "address": address if receive == "delivery" else "", "receive": receive, "note": (body.get("note") or "")[:300],
+         "payMethod": body.get("payMethod") or "cod", "history": [[ST_NEW, now, "client"]]}
+    _stock(o, +1)
+    save_order(o, new=True)
+    threading.Thread(target=_after_create, args=(o["id"],), daemon=True).start()
+    return 200, {"ok": True, "order": _public_order(o)}
+
+
+def _after_create(oid):
+    try:
+        o = get_order(oid)
+        reach = _refresh_client(o, resend=False)
+        _notify_new(o)
+        o["botReachable"] = bool(reach)
+        save_order(o)
+    except Exception:
+        log.exception("after_create")
+        try:
+            _X["notify"]("Заказ №%s сохранён, но уведомления не отправились — проверьте его в боте." % oid, key="ord" + oid)
+        except Exception:
+            pass
+
+
+def _public_order(o):
+    return {"id": o["id"], "status": o["status"], "statusText": ST_NAME[o["status"]], "created": o["created"], "total": o["total"],
+            "items": [{k: i.get(k) for k in ("productId", "name", "price", "qty", "size", "color", "img")} for i in o["items"]],
+            "address": o.get("address"), "receive": o.get("receive"), "history": o.get("history", []),
+            "canCancel": o["status"] == ST_NEW, "canConfirm": o["status"] in (ST_SENT, ST_NOGOT)}
+
+
+def set_status(oid, new, by, reason=None):
+    """Единая точка смены статуса. Возвращает (ok, order|сообщение)."""
+    with _L:
+        o = get_order(oid)
+        if not o:
+            return False, "Заказ не найден"
+        cur = o["status"]
+        ok = {ST_ACC: (ST_NEW,), ST_SENT: (ST_ACC, ST_NOGOT), ST_DONE: (ST_SENT, ST_NOGOT), ST_NOGOT: (ST_SENT, ST_NOGOT),
+              ST_CANCEL: (ST_NEW, ST_ACC)}.get(new, ())
+        if cur not in ok:
+            return False, "Статус уже изменён: %s" % ST_NAME[cur]
+        if new == ST_NOGOT and cur == ST_NOGOT:
+            return False, "Вы уже сообщили, что не получили заказ"
+        o["status"] = new
+        o.setdefault("history", []).append([new, int(time.time()), by])
+        if new == ST_CANCEL:
+            o["cancelReason"] = reason or ""
+        save_order(o)
+    if new == ST_CANCEL:
+        _stock(o, -1)
+    _refresh_client(o)
+    _refresh_admins(o)
+    save_order(o)
+    if new == ST_DONE:
+        _alert_staff(o, "🎉 Клиент получил заказ №%s (%s)." % (o["id"], _X["esc"](o["name"])))
+    if new == ST_NOGOT:
+        _alert_staff(o, "⚠️ <b>Клиент не получил заказ №%s</b>\n👤 %s\n📞 %s\n📍 %s\nСвяжитесь с клиентом." % (
+            o["id"], _X["esc"](o["name"]), _X["esc"](o["phone"]), _X["esc"](o.get("address") or "—")))
+    if new == ST_CANCEL and by == "client":
+        _alert_staff(o, "❌ Клиент отменил заказ №%s." % o["id"])
+    return True, o
+
+
+def _alert_staff(o, text):
+    for chat in _recipients(o):
+        _X["say"](chat, text)
+
+
+def callback(cb, arg):
+    """Кнопки so:<действие>:<id> из бота."""
+    uid = cb["from"]["id"]
+    act, _, oid = arg.partition(":")
+    ans = lambda t, alert=False: _tg("answerCallbackQuery", callback_query_id=cb["id"], text=t, show_alert=alert)
+    if act in ("chl", "cha", "chd", "chx", "pba", "pby", "pbs"):
+        return _channels_cb(cb, act, oid, ans)
+    if act in ("qs", "qc", "qn", "qy", "qx"):
+        return _qo_cb(cb, act, oid, ans)
+    o = get_order(oid)
+    if not o:
+        return ans("Заказ не найден", True)
+    staff = {"acc": ST_ACC, "snt": ST_SENT, "adc": ST_CANCEL}
+    if act in staff:
+        if not _can_manage(uid, o):
+            return ans("Только для администратора", True)
+        ok, res = set_status(oid, staff[act], "staff:%s" % uid, "Отменён магазином" if act == "adc" else None)
+        return ans("Готово" if ok else res, not ok)
+    if uid != o["tg_id"]:
+        return ans("Это не ваш заказ", True)
+    cl = {"got": ST_DONE, "nog": ST_NOGOT, "ccl": ST_CANCEL}.get(act)
+    if not cl:
+        return ans("")
+    ok, res = set_status(oid, cl, "client", "Отменён клиентом")
+    return ans("Спасибо!" if ok else res, not ok)
+
+
+
+# ═════════════════════════ каналы: анонс нового товара ═════════════════════════
+CH_WAIT = {}       # chat админа -> ждём канал (@username, id или пересланное сообщение из канала)
+QO = {}            # chat -> сессия быстрого заказа в боте
+
+
+def get_channels():
+    r = _q("SELECT v FROM meta WHERE k='channels'", one=True)
+    try:
+        return json.loads(r["v"]) if r else []
+    except Exception:
+        return []
+
+
+def _set_channels(lst):
+    _q("INSERT OR REPLACE INTO meta(k,v) VALUES('channels',?)", (json.dumps(lst, ensure_ascii=False),), commit=True)
+    _DIRTY.add("meta")
+
+
+def _site_url():
+    u = (os.environ.get("SITE_URL", "") or "").strip().rstrip("/")
+    return ("https://" + u if u and not u.lower().startswith("http") else u)
+
+
+def _links(pid):
+    """(ссылка «Посмотреть на сайте», ссылка «Заказать»). Если задан MINIAPP_LINK (https://t.me/бот/приложение) — мини-апп открывается сразу на товаре."""
+    bot = _X["bot_username"]() or ""
+    ma = (os.environ.get("MINIAPP_LINK", "") or "").strip().rstrip("/")
+    view = ("%s?startapp=p_%s" % (ma, pid)) if ma else ("https://t.me/%s?start=p_%s" % (bot, pid))
+    return view, "https://t.me/%s?start=o_%s" % (bot, pid)
+
+
+def _channels_menu(chat):
+    chs = get_channels()
+    rows = [[{"text": "🗑 " + (c.get("title") or c["id"])[:32], "callback_data": "so:chd:%d" % i}] for i, c in enumerate(chs)]
+    rows.append([{"text": "➕ Добавить канал", "callback_data": "so:cha"}])
+    rows.append([{"text": "⬅️ Меню", "callback_data": "bt:menu"}])
+    txt = "📢 <b>Каналы для новых товаров</b>\n\nПри публикации нового товара бот отправит в канал главное фото, название, цену и кнопки «Посмотреть на сайте» и «Заказать».\n"
+    txt += ("\nПодключено:\n" + "\n".join("• %s" % _X["esc"](c.get("title") or c["id"]) for c in chs)) if chs else "\nКаналов пока нет."
+    txt += "\n\nЧтобы добавить: сначала сделайте бота администратором канала (право «Публикация сообщений»)."
+    _say(chat, txt, {"inline_keyboard": rows})
+
+
+def _channels_cb(cb, act, arg, ans):
+    uid = cb["from"]["id"]
+    if uid not in set(_X["admin_ids"]()):
+        return ans("Только для администратора", True)
+    if act == "chl":
+        ans("")
+        CH_WAIT.pop(uid, None)
+        return _channels_menu(uid)
+    if act == "cha":
+        ans("")
+        CH_WAIT[uid] = time.time()
+        return _say(uid, "Отправьте <b>@username канала</b> или его числовой id (-100…), либо перешлите сюда любое сообщение из канала.",
+                    {"inline_keyboard": [[{"text": "Отмена", "callback_data": "so:chx"}]]})
+    if act == "chx":
+        CH_WAIT.pop(uid, None)
+        ans("Отменено")
+        return _channels_menu(uid)
+    if act == "pba":
+        ans("")
+        chs = get_channels()
+        if not chs:
+            return _say(uid, "Сначала подключите канал: «📢 Каналы» → «➕ Добавить канал».")
+        n = len(_pub_products())
+        return _say(uid, "📢 <b>Опубликовать ВСЕ товары в канал?</b>\n\nТоваров: <b>%d</b>, каналов: <b>%d</b>.\nКаждый товар уйдёт отдельным постом (фото, название, цена, кнопки). Из-за лимита Telegram это займёт примерно %d мин. Остановить можно в любой момент." % (
+            n, len(chs), max(1, int(n * 3.2 / 60))), {"inline_keyboard": [[{"text": "✅ Да, опубликовать", "callback_data": "so:pby"}], [{"text": "Отмена", "callback_data": "bt:menu"}]]})
+    if act == "pby":
+        ok, res = publish_all(uid)
+        ans("Запущено" if ok else res, not ok)
+        if ok:
+            _say(uid, "⏳ Публикую %d товаров в канал. Итог пришлю сюда.%s" % (res, ""), {"inline_keyboard": [[{"text": "⏹ Остановить", "callback_data": "so:pbs"}]]})
+        return
+    if act == "pbs":
+        PUB["stop"] = True
+        return ans("Останавливаю после текущего товара")
+    if act == "chd":
+        chs = get_channels()
+        try:
+            chs.pop(int(arg))
+        except Exception:
+            return ans("Не найдено", True)
+        _set_channels(chs)
+        ans("Канал отключён")
+        return _channels_menu(uid)
+
+
+def on_message(chat, m):
+    """Ждём канал от админа. True — сообщение обработано."""
+    if chat not in CH_WAIT or chat not in set(_X["admin_ids"]()):
+        return False
+    ref = None
+    fc = m.get("forward_from_chat") or ((m.get("forward_origin") or {}).get("chat"))
+    if fc:
+        ref = fc.get("id")
+    else:
+        t = (m.get("text") or "").strip()
+        mm = re.search(r"(?:t\.me/|@)([A-Za-z][\w]{3,})|^(-100\d+)$", t)
+        ref = ("@" + mm.group(1)) if mm and mm.group(1) else (int(mm.group(2)) if mm and mm.group(2) else None)
+    if not ref:
+        _say(chat, "Не понял. Пришлите @username канала, id вида -100… или перешлите сообщение из канала.")
+        return True
+    info = _tg("getChat", chat_id=ref)
+    if not info or info.get("type") != "channel":
+        _say(chat, "Канал не найден (или это не канал). Проверьте адрес и что бот добавлен в канал.")
+        return True
+    me = _tg("getMe") or {}
+    mem = _tg("getChatMember", chat_id=info["id"], user_id=me.get("id")) or {}
+    if mem.get("status") != "administrator" or not mem.get("can_post_messages", True):
+        _say(chat, "Бот не администратор этого канала или нет права «Публикация сообщений». Добавьте бота в администраторы и отправьте канал снова.")
+        return True
+    chs = [c for c in get_channels() if c["id"] != info["id"]]
+    chs.append({"id": info["id"], "title": info.get("title") or "", "username": info.get("username") or ""})
+    _set_channels(chs)
+    CH_WAIT.pop(chat, None)
+    _say(chat, "✅ Канал «%s» подключён. Новые товары будут публиковаться в нём автоматически." % _X["esc"](info.get("title") or ""))
+    _channels_menu(chat)
+    return True
+
+
+def post_to_channels(p):
+    """Пост о новом товаре: главное фото, название, цена и две кнопки."""
+    chs = get_channels()
+    if not chs:
+        return 0
+    esc = _X["esc"]
+    pid = p["id"]
+    done = 0
+    view, order = _links(pid)
+    cap = "<b>%s</b>\n\n💰 %s" % (esc(p.get("name") or ""), _money(p.get("price") or 0))
+    try:
+        if p.get("oldPrice") and float(p["oldPrice"]) > float(p.get("price") or 0):
+            cap = "<b>%s</b>\n\n💰 <b>%s</b>  <s>%s</s>" % (esc(p.get("name") or ""), _money(p["price"]), _money(p["oldPrice"]))
+    except Exception:
+        pass
+    markup = {"inline_keyboard": [[{"text": "👁 Посмотреть на сайте", "url": view}, {"text": "🛒 Заказать", "url": order}]]}
+    img = (p.get("images") or [None])[0]
+    photo = _photo_bytes({"img": img}) if isinstance(img, str) else None
+    for c in chs:
+        try:
+            if photo:
+                r = requests.post("https://api.telegram.org/bot%s/sendPhoto" % _X["token"],
+                                  data={"chat_id": c["id"], "caption": cap, "parse_mode": "HTML", "reply_markup": json.dumps(markup)},
+                                  files={"photo": ("p.jpg", photo)}, timeout=90)
+                ok = r.status_code == 200 and r.json().get("ok")
+                err = "" if ok else r.text[:200]
+            else:
+                ok = _tg("sendMessage", chat_id=c["id"], text=cap, parse_mode="HTML", reply_markup=markup) is not None
+                err = "" if ok else "sendMessage"
+            if ok:
+                done += 1
+            if not ok:
+                _X["notify"]("Не удалось опубликовать товар «%s» в канале %s: <code>%s</code>" % (esc(p.get("name") or ""), esc(c.get("title") or c["id"]), esc(err)), key="chpost" + str(c["id"]), every=600)
+        except Exception:
+            log.exception("channel post")
+    return done
+
+
+def announce(pid):
+    """Вызывается ботом при создании НОВОГО товара (не при импорте)."""
+    def run():
+        try:
+            import catalog_sync
+            p = catalog_sync.get_product(pid)
+            if p:
+                post_to_channels(p)
+        except Exception:
+            log.exception("announce")
+    threading.Thread(target=run, daemon=True).start()
+
+
+
+# ═════════════════════════ массовая публикация всех товаров в каналы ═════════════════════════
+PUB = {"run": False, "stop": False, "done": 0, "total": 0, "fail": 0}
+
+
+def _pub_products(ids=None):
+    import catalog_sync
+    lst = [p for p in catalog_sync.products() if p.get("active") is not False and not p.get("hidden")]
+    if ids:
+        want = set(ids)
+        lst = [p for p in lst if p.get("id") in want]
+    # старые первыми, новые — последними (внизу ленты канала)
+    lst.sort(key=lambda p: ((p.get("createdAt") or {}).get("seconds") or 0) if isinstance(p.get("createdAt"), dict) else 0)
+    return lst
+
+
+def publish_all(chat, ids=None):
+    """Запускает публикацию в фоне. Возвращает (ok, сообщение|число товаров)."""
+    chs = get_channels()
+    if not chs:
+        return False, "В боте не подключены каналы: /menu → 📢 Каналы → «Добавить канал»."
+    with _L:
+        if PUB["run"]:
+            return False, "Публикация уже идёт: %d из %d" % (PUB["done"], PUB["total"])
+        lst = _pub_products(ids)
+        if not lst:
+            return False, "Нет товаров для публикации."
+        PUB.update(run=True, stop=False, done=0, total=len(lst), fail=0)
+
+    def job():
+        t0 = time.time(); fails_in_row = 0
+        try:
+            for i, p in enumerate(lst):
+                if PUB["stop"]:
+                    break
+                n = post_to_channels(p)
+                PUB["done"] = i + 1
+                if n:
+                    fails_in_row = 0
+                else:
+                    PUB["fail"] += 1; fails_in_row += 1
+                    if fails_in_row >= 5:
+                        _say(chat, "⚠️ Публикация остановлена: 5 неудач подряд. Проверьте права бота в канале (/menu → 📢 Каналы).")
+                        break
+                if (i + 1) % 25 == 0:
+                    _say(chat, "📢 Опубликовано %d из %d…" % (i + 1, len(lst)))
+                time.sleep(3.2)         # лимит Telegram: ~20 сообщений в минуту в один канал
+            _say(chat, "%s Публикация в канал завершена: отправлено %d из %d%s. Заняло %d мин." % (
+                "⏹" if PUB["stop"] else "✅", PUB["done"] - PUB["fail"], len(lst), (", ошибок %d" % PUB["fail"]) if PUB["fail"] else "",
+                max(1, int((time.time() - t0) / 60))))
+        except Exception:
+            log.exception("publish_all")
+            _say(chat, "❌ Публикация прервалась из-за ошибки. Опубликовано %d из %d." % (PUB["done"], len(lst)))
+        finally:
+            PUB["run"] = False
+    threading.Thread(target=job, name="pub-all", daemon=True).start()
+    return True, len(lst)
+
+
+# ═════════════════════════ deep-link из канала: просмотр и заказ в боте ═════════════════════════
+def _qo_cancel(chat):
+    QO.pop(chat, None)
+
+
+def deeplink(chat, user, arg):
+    """/start p_<id> — открыть товар в мини-аппе; /start o_<id> — оформить заказ прямо в боте."""
+    import catalog_sync
+    kind, pid = arg[0], arg[2:]
+    p = catalog_sync.get_product(pid)
+    if not p or p.get("active") is False or p.get("hidden"):
+        return _say(chat, "Этот товар больше не доступен.")
+    site = _site_url()
+    wa = lambda text, url: {"inline_keyboard": [[{"text": text, "web_app": {"url": url}}]]} if url.lower().startswith("https://") else None
+    if kind == "p":
+        mk = wa("🛍 Открыть в магазине", "%s/?product=%s" % (site, pid)) if site else None
+        return _say(chat, "<b>%s</b>\n💰 %s" % (_X["esc"](p.get("name") or ""), _money(p.get("price") or 0)), mk)
+    u = user_by_tg(chat)
+    if not u:
+        mk = wa("📝 Зарегистрироваться", site + "/") if site else None
+        return _say(chat, "Чтобы оформить заказ, сначала зарегистрируйтесь в магазине: нажмите кнопку, затем «Регистрация» → «Привязать аккаунт». После этого вернитесь и нажмите «Заказать» ещё раз." if mk
+                    else "Чтобы оформить заказ, сначала зарегистрируйтесь в мини-приложении магазина.", mk)
+    QO[chat] = {"pid": pid, "size": None if p.get("sizes") else "", "color": None if p.get("colors") else "", "qty": None}
+    _qo_step(chat)
+
+
+def _qo_step(chat):
+    import catalog_sync
+    st = QO.get(chat)
+    if not st:
+        return
+    p = catalog_sync.get_product(st["pid"])
+    if not p or (p.get("stockQty") is not None and int(p.get("stockQty") or 0) < 1) or p.get("inStock") is False:
+        QO.pop(chat, None)
+        return _say(chat, "😔 Этого товара сейчас нет в наличии.")
+    esc = _X["esc"]
+    head = "🛒 <b>%s</b> — %s\n" % (esc(p.get("name") or ""), _money(_price(p, st["size"] or None)))
+    cancel = [{"text": "✖️ Отмена", "callback_data": "so:qx"}]
+    if st["size"] is None:
+        rows = [[{"text": str(z), "callback_data": "so:qs:%d" % i}] for i, z in enumerate(p["sizes"])]
+        return _say(chat, head + "Выберите размер:", {"inline_keyboard": rows + [cancel]})
+    if st["color"] is None:
+        rows = [[{"text": str(z), "callback_data": "so:qc:%d" % i}] for i, z in enumerate(p["colors"])]
+        return _say(chat, head + "Выберите цвет:", {"inline_keyboard": rows + [cancel]})
+    if st["qty"] is None:
+        mx = min(5, int(p["stockQty"])) if p.get("stockQty") is not None else 5
+        row = [{"text": str(n), "callback_data": "so:qn:%d" % n} for n in range(1, max(1, mx) + 1)]
+        return _say(chat, head + "Сколько штук?", {"inline_keyboard": [row, cancel]})
+    u = user_by_tg(chat)
+    var = ", ".join(x for x in (("размер " + st["size"]) if st["size"] else "", ("цвет " + st["color"]) if st["color"] else "") if x)
+    total = _price(p, st["size"] or None) * st["qty"]
+    _say(chat, "🧾 <b>Проверьте заказ</b>\n\n%s%s ×%d\n💰 Итого: <b>%s</b>\n\n👤 %s\n📞 %s\n📍 %s\n\nДанные берутся из вашего профиля (изменить можно в мини-приложении)." % (
+        esc(p.get("name") or ""), (" (%s)" % esc(var)) if var else "", st["qty"], _money(total), esc(u["fio"] or ""), esc(u["phone"] or ""), esc(u["address"] or "—")),
+        {"inline_keyboard": [[{"text": "✅ Подтвердить заказ", "callback_data": "so:qy"}], cancel]})
+
+
+def _qo_cb(cb, act, arg, ans):
+    import catalog_sync
+    chat = cb["from"]["id"]
+    st = QO.get(chat)
+    if act == "qx":
+        QO.pop(chat, None)
+        return ans("Отменено")
+    if not st:
+        return ans("Сессия устарела — нажмите «Заказать» в канале ещё раз", True)
+    p = catalog_sync.get_product(st["pid"])
+    if not p:
+        QO.pop(chat, None)
+        return ans("Товар недоступен", True)
+    try:
+        if act == "qs":
+            st["size"] = p["sizes"][int(arg)]
+        elif act == "qc":
+            st["color"] = p["colors"][int(arg)]
+        elif act == "qn":
+            st["qty"] = max(1, min(99, int(arg)))
+        elif act == "qy":
+            if st["qty"] is None:
+                return ans("Выберите количество", True)
+            code, res = create_order(chat, {"items": [{"productId": st["pid"], "qty": st["qty"], "size": st["size"] or None, "color": st["color"] or None}],
+                                            "receive": "delivery", "payMethod": "cod"})
+            QO.pop(chat, None)
+            if res.get("ok"):
+                return ans("Заказ оформлен")      # статус «принят, ожидание» клиенту и карточку админу отправляет create_order
+            _say(chat, "❌ " + (res.get("error") or "Не удалось оформить заказ"))
+            return ans("Ошибка", True)
+    except (IndexError, ValueError, KeyError):
+        return ans("Не получилось, начните заново", True)
+    ans("")
+    _qo_step(chat)
+
+
+# ═════════════════════════ HTTP-маршруты ═════════════════════════
+def _need_user(headers):
+    tgu, tg_id = _auth(headers)
+    return tgu, tg_id
+
+
+def handle(method, path, headers, raw):
+    """Возвращает (код, dict). path без query."""
+    if method == "GET" and path == "/api/health":
+        n = _q("SELECT COUNT(*) c FROM users", one=True)["c"]
+        m = _q("SELECT COUNT(*) c FROM orders", one=True)["c"]
+        return 200, {"ok": True, "users": n, "orders": m, "backup": bool(SHOP_REPO and SHOP_TOKEN), "private": _ST["private"],
+                     "bot": _X["bot_username"]()}
+    if method != "POST":
+        return 404, {"ok": False, "error": "not found"}
+    try:
+        body = json.loads(raw or b"{}") if raw else {}
+        if not isinstance(body, dict):
+            raise ValueError
+    except Exception:
+        return 400, {"ok": False, "error": "bad json"}
+    tgu, tg_id = _need_user(headers)
+    ip = headers.get("X-Forwarded-For", "").split(",")[0].strip() or "-"
+
+    if path == "/api/login":                       # вход по логину/паролю вне Telegram
+        login, pw = str(body.get("login") or "").strip(), str(body.get("password") or "")
+        if _limited("login:%s:%s" % (ip, login.lower()), 8, 600):
+            return 429, {"ok": False, "error": "Слишком много попыток, подождите 10 минут"}
+        u = user_by_login(login)
+        if not u or not hmac.compare_digest(u["ph"], _hash(pw, u["salt"])):
+            return 401, {"ok": False, "error": "Неверный логин или пароль"}
+        return 200, {"ok": True, "user": _public_user(u), "token": make_token(u["tg_id"])}
+
+    if not tg_id:
+        return 401, {"ok": False, "error": "Откройте магазин из Telegram или войдите"}
+    u = user_by_tg(tg_id)
+
+    if path == "/api/me":
+        try:
+            is_adm = int(tg_id) in {int(x) for x in _X["admin_ids"]()}
+        except Exception:
+            is_adm = False
+        if u:
+            return 200, {"ok": True, "registered": True, "isAdmin": is_adm, "user": _public_user(u), "token": make_token(tg_id)}
+        t = tgu or {}
+        return 200, {"ok": True, "registered": False, "isAdmin": is_adm, "tg": {"id": tg_id, "first_name": t.get("first_name", ""), "last_name": t.get("last_name", ""),
+                                                             "username": t.get("username", ""), "photo_url": t.get("photo_url", "")}}
+
+    if path == "/api/register":
+        if not tgu:
+            return 403, {"ok": False, "error": "Регистрация доступна только из Telegram"}
+        if u:
+            return 409, {"ok": False, "error": "Этот Telegram уже привязан к аккаунту"}
+        login = str(body.get("login") or "").strip()
+        pw = str(body.get("password") or "")
+        phone = re.sub(r"[^\d+]", "", str(body.get("phone") or ""))
+        address = str(body.get("address") or "").strip()
+        fio = str(body.get("fio") or "").strip()[:80] or ("%s %s" % (tgu.get("first_name", ""), tgu.get("last_name", ""))).strip()
+        if not re.fullmatch(r"[A-Za-z0-9_.@-]{3,32}", login):
+            return 400, {"ok": False, "error": "Логин: 3–32 символа, латиница, цифры и _ . - @"}
+        if len(pw) < 6:
+            return 400, {"ok": False, "error": "Пароль не короче 6 символов"}
+        if len(re.sub(r"\D", "", phone)) < 9:
+            return 400, {"ok": False, "error": "Укажите реальный номер телефона"}
+        if len(address) < 5:
+            return 400, {"ok": False, "error": "Укажите адрес"}
+        if _limited("reg:" + ip, 10, 3600):
+            return 429, {"ok": False, "error": "Слишком много попыток"}
+        if user_by_login(login):
+            return 409, {"ok": False, "error": "Такой логин уже занят"}
+        salt = os.urandom(16).hex()
+        now = int(time.time())
+        try:
+            _q("INSERT INTO users(tg_id,login,salt,ph,fio,phone,address,tg_name,username,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+               (tg_id, login, salt, _hash(pw, salt), fio, phone, address[:300],
+                ("%s %s" % (tgu.get("first_name", ""), tgu.get("last_name", ""))).strip(), tgu.get("username", ""), now, now), commit=True)
+        except sqlite3.IntegrityError:
+            return 409, {"ok": False, "error": "Логин уже занят или аккаунт уже есть"}
+        _DIRTY.add("users")
+        _X["say"](tg_id, "✅ <b>Аккаунт привязан к вашему Telegram.</b>\nЛогин: <code>%s</code>\nЗаказы и уведомления о них будут приходить сюда." % _X["esc"](login))
+        return 200, {"ok": True, "user": _public_user(user_by_tg(tg_id)), "token": make_token(tg_id)}
+
+    if path == "/api/admin/publish":                 # кнопка «Публикация товаров» в админке сайта (только админ бота, вход из Telegram)
+        if tg_id not in set(_X["admin_ids"]()):
+            return 403, {"ok": False, "error": "Только для администратора бота. Откройте магазин из Telegram под админским аккаунтом."}
+        ids = body.get("ids") if isinstance(body.get("ids"), list) else None
+        ok, res = publish_all(tg_id, [str(x) for x in ids] if ids else None)
+        return (200, {"ok": True, "total": res}) if ok else (409, {"ok": False, "error": res})
+
+    if not u:
+        return 403, {"ok": False, "error": "Сначала привяжите аккаунт"}
+
+    if path == "/api/profile":
+        sets, args = [], []
+        for k, lim in (("fio", 80), ("phone", 30), ("address", 300)):
+            if k in body:
+                sets.append("%s=?" % k)
+                args.append(str(body[k]).strip()[:lim])
+        if body.get("password"):
+            if len(str(body["password"])) < 6:
+                return 400, {"ok": False, "error": "Пароль не короче 6 символов"}
+            salt = os.urandom(16).hex()
+            sets += ["salt=?", "ph=?"]
+            args += [salt, _hash(str(body["password"]), salt)]
+        if sets:
+            _q("UPDATE users SET %s, updated=? WHERE tg_id=?" % ",".join(sets), args + [int(time.time()), tg_id], commit=True)
+            _DIRTY.add("users")
+        return 200, {"ok": True, "user": _public_user(user_by_tg(tg_id))}
+
+    if path == "/api/order":
+        return create_order(tg_id, body)
+
+    if path == "/api/orders":
+        rows = _q("SELECT id FROM orders WHERE tg_id=? ORDER BY created DESC LIMIT 50", (tg_id,))
+        return 200, {"ok": True, "orders": [_public_order(get_order(r["id"])) for r in rows]}
+
+    if path in ("/api/order/received", "/api/order/cancel"):
+        o = get_order(str(body.get("id")))
+        if not o or o["tg_id"] != tg_id:
+            return 404, {"ok": False, "error": "Заказ не найден"}
+        if path.endswith("cancel"):
+            ok, res = set_status(o["id"], ST_CANCEL, "client", "Отменён клиентом")
+        else:
+            ok, res = set_status(o["id"], ST_DONE if body.get("got", True) else ST_NOGOT, "client")
+        return (200, {"ok": True, "order": _public_order(res)}) if ok else (409, {"ok": False, "error": res})
+
+    return 404, {"ok": False, "error": "not found"}
+
+
+# ═════════════════════════ резервная копия в приватный GitHub ═════════════════════════
+def _gh(method, path, **kw):
+    return requests.request(method, "https://api.github.com/repos/%s%s" % (SHOP_REPO, path),
+                            headers={"Authorization": "Bearer " + SHOP_TOKEN, "Accept": "application/vnd.github+json"}, timeout=60, **kw)
+
+
+def _is_private():
+    if _ST["private"] is None:
+        r = requests.get("https://api.github.com/repos/" + SHOP_REPO, headers={"Authorization": "Bearer " + SHOP_TOKEN}, timeout=30)
+        if r.status_code != 200:
+            raise RuntimeError("репозиторий %s недоступен для токена (HTTP %s)" % (SHOP_REPO, r.status_code))
+        _ST["private"] = bool(r.json().get("private"))
+    return _ST["private"]
+
+
+def _gh_put(path, content, msg):
+    for attempt in (0, 1):
+        sha = _SHA.get(path)
+        if sha is None or attempt:
+            g = _gh("GET", "/contents/%s" % path, params={"ref": SHOP_BRANCH})
+            sha = g.json().get("sha") if g.status_code == 200 else None
+        body = {"message": msg, "content": base64.b64encode(content).decode(), "branch": SHOP_BRANCH}
+        if sha:
+            body["sha"] = sha
+        r = _gh("PUT", "/contents/%s" % path, json=body)
+        if r.status_code in (200, 201):
+            _SHA[path] = r.json()["content"]["sha"]
+            _ST["commits"] += 1
+            return
+        _SHA.pop(path, None)
+        if attempt:
+            raise RuntimeError("GitHub %s: %s" % (r.status_code, r.text[:200]))
+
+
+def _dump(key):
+    if key == "users":
+        return ("data/users.json", [dict(r) for r in _q("SELECT * FROM users ORDER BY tg_id")])
+    if key == "meta":
+        r = _q("SELECT v FROM meta WHERE k='seq'", one=True)
+        return ("data/meta.json", {"seq": int(r["v"]) if r else 1000, "channels": get_channels()})
+    mon = key.split(":", 1)[1]
+    rows = [dict(r) for r in _q("SELECT * FROM orders ORDER BY created")]
+    return ("data/orders-%s.json" % mon, [r for r in rows if _month(r["created"]) == mon])
+
+
+def backup_now():
+    if not (SHOP_REPO and SHOP_TOKEN):
+        return
+    if not _is_private():
+        _X["notify"]("Репозиторий <code>%s</code> ПУБЛИЧНЫЙ. Резервная копия клиентов отключена, пока вы не сделаете его Private (Settings → Danger zone → Change visibility)." % SHOP_REPO,
+                     key="pub", every=3600)
+        return
+    with _L:
+        keys = list(_DIRTY)
+        _DIRTY.clear()
+    for k in keys:
+        try:
+            path, data = _dump(k)
+            with _L:
+                payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+            _gh_put(path, payload, "shop backup %s" % path)
+            _ST["ok_at"], _ST["err"] = time.time(), ""
+        except Exception as e:
+            _DIRTY.add(k)
+            _ST["err"] = str(e)[:300]
+            log.warning("backup %s: %s", k, e)
+            _X["notify"]("Резервная копия клиентов/заказов в GitHub не сохранилась: <code>%s</code>" % _X["esc"](str(e)[:300]), key="bk", every=1800)
+
+
+def restore_if_empty():
+    """Диск пустой (новый хостинг) — поднимаем клиентов и заказы из приватного репозитория."""
+    if not (SHOP_REPO and SHOP_TOKEN):
+        return
+    if _q("SELECT COUNT(*) c FROM users", one=True)["c"] or _q("SELECT COUNT(*) c FROM orders", one=True)["c"]:
+        return
+    try:
+        if not _is_private():
+            return
+        r = _gh("GET", "/contents/data", params={"ref": SHOP_BRANCH})
+        if r.status_code != 200:
+            return
+        hdr = {"Authorization": "Bearer " + SHOP_TOKEN, "Accept": "application/vnd.github.raw+json"}
+        for f in r.json():
+            raw = requests.get("https://api.github.com/repos/%s/contents/%s" % (SHOP_REPO, f["path"]),
+                               params={"ref": SHOP_BRANCH}, headers=hdr, timeout=90)
+            if raw.status_code != 200:
+                continue
+            data = raw.json()
+            _SHA[f["path"]] = f["sha"]
+            if f["name"] == "users.json":
+                for u in data:
+                    _q("INSERT OR REPLACE INTO users(tg_id,login,salt,ph,fio,phone,address,tg_name,username,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                       tuple(u.get(k) for k in ("tg_id", "login", "salt", "ph", "fio", "phone", "address", "tg_name", "username", "created", "updated")))
+            elif f["name"].startswith("orders-"):
+                for o in data:
+                    _q("INSERT OR REPLACE INTO orders(id,tg_id,status,created,updated,data) VALUES(?,?,?,?,?,?)",
+                       (o["id"], o["tg_id"], o["status"], o["created"], o["updated"], o["data"]))
+            elif f["name"] == "meta.json":
+                _q("INSERT OR REPLACE INTO meta(k,v) VALUES('seq',?)", (str(data.get("seq", 1000)),))
+                if data.get("channels"):
+                    _q("INSERT OR REPLACE INTO meta(k,v) VALUES('channels',?)", (json.dumps(data["channels"], ensure_ascii=False),))
+        with _L:
+            _conn.commit()
+        mx = _q("SELECT MAX(CAST(id AS INTEGER)) m FROM orders", one=True)["m"]
+        cur = _q("SELECT v FROM meta WHERE k='seq'", one=True)
+        if mx and (not cur or int(cur["v"]) < mx):
+            _q("INSERT OR REPLACE INTO meta(k,v) VALUES('seq',?)", (str(mx),), commit=True)
+        _ST["restored"] = _q("SELECT COUNT(*) c FROM users", one=True)["c"]
+        log.info("Восстановлено из GitHub: клиентов %s", _ST["restored"])
+        if _ST["restored"]:
+            _X["notify"]("Данные клиентов и заказов восстановлены из GitHub: клиентов %s." % _ST["restored"], key="restore", every=0, icon="♻️")
+    except Exception as e:
+        log.exception("restore")
+        _X["notify"]("Не удалось восстановить данные из GitHub: <code>%s</code>" % _X["esc"](str(e)[:300]), key="restore_err")
+
+
+def _loop():
+    while True:
+        time.sleep(BACKUP_EVERY)
+        try:
+            if _DIRTY:
+                backup_now()
+        except Exception:
+            log.exception("backup loop")
+
+
+def report():
+    try:
+        n = _q("SELECT COUNT(*) c FROM users", one=True)["c"]
+        m = _q("SELECT COUNT(*) c FROM orders", one=True)["c"]
+    except Exception:
+        return "🛒 Магазин: база недоступна"
+    bk = "не настроена (SHOP_REPO)" if not SHOP_REPO else ("ПУБЛИЧНЫЙ репозиторий!" if _ST["private"] is False else
+          ("ошибка: " + _ST["err"] if _ST["err"] else ("ок, коммитов %s" % _ST["commits"])))
+    return "🛒 Магазин: клиентов %s, заказов %s\n💾 Резерв в GitHub: %s" % (n, m, bk)
+
+
+def init(tg, say, esc, admin_ids, token, notify, db=None, bot_username=None):
+    _X.update(tg=tg, say=say, esc=esc, admin_ids=admin_ids, token=token, notify=notify, db=db, bot_username=bot_username or (lambda: ""))
+    _open()
+    restore_if_empty()
+    threading.Thread(target=_loop, name="shop-backup", daemon=True).start()
+    log.info("shop_api: SQLite %s, backup=%s", DATA_DIR, SHOP_REPO or "выкл")

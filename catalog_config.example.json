@@ -1,0 +1,7 @@
+{
+  "GH_TOKEN": "github_pat_...",
+  "GH_REPO": "ВашЛогин/Korvon.shop",
+  "GH_BRANCH": "main",
+  "SHOP_REPO": "ВашЛогин/korvon-data",
+  "SHOP_TOKEN": "(необязательно: если не указан, берётся GH_TOKEN)"
+}
