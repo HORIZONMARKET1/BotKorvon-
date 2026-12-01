@@ -1939,7 +1939,7 @@ def handle(u):
         if not arg and bot_tools and bot_tools.role(chat)[0]:
             return bot_tools.show_menu(chat)
         return on_start(chat, m.get("from") or {}, arg)
-    if text.startswith("/"):
+    if text.startswith("/") and not text.startswith("//"):  # «//» — комментарий в начале firebaseConfig, это не команда
         return on_command(chat, text.split()[0].split("@")[0].lower(), text)
     if shop_api and shop_api.on_message(chat, m):
         return
