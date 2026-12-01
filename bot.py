@@ -126,7 +126,29 @@ def tg(method, _t=40, **p):
     return None
 
 
+_EDIT = threading.local()   # кнопка меню нажата: первый ответ боту правит это же сообщение, а не шлёт новое
+
+
+def _edit_begin(cb):
+    m = cb.get("message") or {}
+    _EDIT.chat, _EDIT.mid, _EDIT.used = (m.get("chat") or {}).get("id"), m.get("message_id"), False
+
+
+def _edit_end():
+    _EDIT.chat = _EDIT.mid = None
+
+
 def say(chat, text, **kw):
+    mid = getattr(_EDIT, "mid", None)
+    if mid and getattr(_EDIT, "chat", None) == chat and set(kw) <= {"reply_markup"}:
+        _EDIT.mid = None            # правим только один раз за нажатие
+        LAST_TG_ERR["text"] = ""
+        er = tg("editMessageText", chat_id=chat, message_id=mid, text=text, parse_mode="HTML", disable_web_page_preview=True,
+                reply_markup=kw.get("reply_markup") or {"inline_keyboard": []})
+        if er is not None or "not modified" in LAST_TG_ERR["text"]:
+            _EDIT.used = True
+            return er if isinstance(er, dict) else {"message_id": mid, "chat": {"id": chat}}
+        # не вышло (например, это сообщение с фото) — отправим новым ниже
     r = tg("sendMessage", chat_id=chat, text=text, parse_mode="HTML", disable_web_page_preview=True, **kw)
     if r is None and kw.get("reply_markup"):
         # Telegram отклонил сообщение с кнопкой — сообщаем админам (кроме случаев, когда клиент заблокировал бота)
@@ -330,9 +352,18 @@ def on_callback(cb):
     uid = cb["from"]["id"]
     act, _, oid = (cb.get("data") or "").partition(":")
     if act == "bt" and bot_tools:   # меню/товары/каталоги: админ и продавцы (роль проверяет bot_tools)
-        return bot_tools.callback(cb, oid)
+        _edit_begin(cb)             # навигация по меню идёт в ОДНОМ сообщении
+        try:
+            return bot_tools.callback(cb, oid)
+        finally:
+            _edit_end()
     if act == "so" and shop_api:    # заказы магазина: Принят / Отправлено / Получил / Не получил (права проверяет shop_api)
-        return shop_api.callback(cb, oid)
+        if oid.split(":")[0] in ("chl", "cha", "chd", "chx", "pba", "fbl", "fba", "fbd"):   # каналы и Firebase — тоже в одном сообщении
+            _edit_begin(cb)
+        try:
+            return shop_api.callback(cb, oid)
+        finally:
+            _edit_end()
     kyc_acts = ("kok", "kno", "kback", "kr", "ip")
     allowed = (set(admin_ids()) | set(kyc_admins())) if act in kyc_acts else set(admin_ids())
     if uid not in allowed:
@@ -1968,7 +1999,8 @@ def main():
         import bot_tools as _bt
         _bt.init(db, tg, say, esc, admin_ids, TOKEN, notify_admins,
                  hooks={"promo_enqueue": promo_enqueue, "watchers": notify_watchers, "send_photo": send_bytes_photo,
-                      "channel_post": lambda pid: shop_api and shop_api.announce(pid)})
+                      "channel_post": lambda pid: shop_api and shop_api.announce(pid),
+                      "edited": lambda: getattr(_EDIT, "used", False), "inplace": lambda: bool(getattr(_EDIT, "mid", None))})
         bot_tools = _bt
     except Exception:
         log.exception("bot_tools не загружен")
