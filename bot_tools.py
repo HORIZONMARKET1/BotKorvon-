@@ -274,7 +274,7 @@ def show_menu(chat):
     r, _ = role(chat)
     if r == "admin":
         rows = [[B("🆕 Новая публикация", "new")], [B("📦 Товары", "pl:0")], [B("📁 Каталоги и подкаталоги", "cm")],
-                [B("📥 Опубликовать данные JSON", "imp")], [B("📊 Статус каталога", "st")], [{"text": "📢 Каналы", "callback_data": "so:chl"}, {"text": "📢 Опубликовать все", "callback_data": "so:pba"}], [B("🗑 Очистить GitHub", "cl")]]
+                [B("📥 Опубликовать данные JSON", "imp")], [B("📊 Статус каталога", "st")], [{"text": "📢 Каналы", "callback_data": "so:chl"}, {"text": "📢 Опубликовать все", "callback_data": "so:pba"}], [{"text": "🔥 Firebase сайта", "callback_data": "so:fbl"}], [B("🗑 Очистить GitHub", "cl")]]
         txt = "<b>Меню администратора</b>"
     elif r == "seller":
         rows = [[B("🆕 Новая публикация", "new")], [B("📦 Мои товары", "pl:0")]]
