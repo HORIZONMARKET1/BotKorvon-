@@ -29,6 +29,7 @@ C = {}            # db, tg, say, esc, admin_ids, token, notify, hooks
 NEW = {}          # chat -> сессия (товар / каталог)
 PENDING = {}      # token -> файл копии, ждёт подтверждения
 LISTQ = {}        # chat -> строка поиска в списке товаров
+PANEL = {}        # chat -> id сообщения с меню (одно на чат)
 MAX_PHOTOS = 8
 DATA_RE = re.compile(r"^data:image/(\w+);base64,(.*)$", re.S)
 STORE_COLS = ("products", "catalogs", "subcatalogs")   # живут в GitHub, в Firestore не пишутся
@@ -73,6 +74,8 @@ def _answer(cb, text="", alert=False):
 
 
 def _clear_buttons(cb):
+    if _hook("edited"):     # сообщение уже заменено новым меню — его кнопки не трогаем
+        return
     try:
         m = cb.get("message") or {}
         C["tg"]("editMessageReplyMarkup", chat_id=m["chat"]["id"], message_id=m["message_id"], reply_markup={"inline_keyboard": []})
@@ -281,7 +284,14 @@ def show_menu(chat):
         txt = "<b>Меню продавца</b>"
     else:
         return _say(chat, "Это меню доступно администратору и продавцам. Продавцу нужно привязать Telegram в профиле на сайте (включить уведомления в Telegram).")
-    _say(chat, txt, reply_markup=kb(rows))
+    if not _hook("inplace") and PANEL.get(chat):    # меню по команде: старое меню убираем, чтобы не копились
+        try:
+            C["tg"]("deleteMessage", chat_id=chat, message_id=PANEL.pop(chat))
+        except Exception:
+            pass
+    r = _say(chat, txt, reply_markup=kb(rows))
+    if isinstance(r, dict) and r.get("message_id"):
+        PANEL[chat] = r["message_id"]
 
 
 def command(chat, cmd, text=""):
