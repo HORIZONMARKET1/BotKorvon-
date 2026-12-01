@@ -570,10 +570,16 @@ def _set_site_fb(cfg):
 
 
 def _parse_fb(text):
-    """Достаёт поля firebaseConfig из JS-блока или JSON (кавычки любые)."""
+    """Достаёт поля firebaseConfig из JS-блока или JSON. Понимает любые кавычки (в том числе «умные» из Telegram/iOS)."""
+    s = str(text or "")
+    for ch in "\u201c\u201d\u201e\u201f\u00ab\u00bb\u2033\uff02":
+        s = s.replace(ch, '"')
+    for ch in "\u2018\u2019\u201a\u201b\u2032\uff07`":
+        s = s.replace(ch, "'")
+    s = s.replace("\u00a0", " ").replace("\u200b", "")
     cfg = {}
     for k in FB_KEYS:
-        m = re.search(r"""["']?%s["']?\s*:\s*["']([^"'\n]+)["']""" % k, text or "")
+        m = re.search(r"""(?<![A-Za-z0-9_])["']?%s["']?\s*[:=]\s*["']?([^"'\s,}]+)""" % k, s)
         if m:
             cfg[k] = m.group(1).strip()
     if cfg.get("projectId") and not cfg.get("authDomain"):
@@ -690,7 +696,7 @@ def on_message(chat, m):
         cfg = _parse_fb(m.get("text") or "")
         miss = [k for k in ("apiKey", "projectId", "appId") if not cfg.get(k)]
         if miss:
-            _say(chat, "Не нашёл поля: %s. Пришлите блок firebaseConfig целиком." % ", ".join(miss))
+            _say(chat, "Не нашёл поля: %s (нашёл: %s). Пришлите блок firebaseConfig целиком, одним сообщением." % (", ".join(miss), ", ".join(cfg) or "ничего"))
             return True
         _set_site_fb(cfg)
         FB_WAIT.pop(chat, None)
