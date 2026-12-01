@@ -511,6 +511,8 @@ def callback(cb, arg):
     uid = cb["from"]["id"]
     act, _, oid = arg.partition(":")
     ans = lambda t, alert=False: _tg("answerCallbackQuery", callback_query_id=cb["id"], text=t, show_alert=alert)
+    if act in ("fbl", "fba", "fbd"):
+        return _fb_cb(cb, act, ans)
     if act in ("chl", "cha", "chd", "chx", "pba", "pby", "pbs"):
         return _channels_cb(cb, act, oid, ans)
     if act in ("qs", "qc", "qn", "qy", "qx"):
@@ -545,6 +547,67 @@ def get_channels():
         return json.loads(r["v"]) if r else []
     except Exception:
         return []
+
+
+FB_WAIT = {}       # chat админа -> ждём firebaseConfig для сайта
+FB_KEYS = ("apiKey", "authDomain", "databaseURL", "projectId", "storageBucket", "messagingSenderId", "appId", "measurementId", "vapidKey")
+
+
+def get_site_fb():
+    r = _q("SELECT v FROM meta WHERE k='site_fb'", one=True)
+    try:
+        return json.loads(r["v"]) if r else None
+    except Exception:
+        return None
+
+
+def _set_site_fb(cfg):
+    if cfg:
+        _q("INSERT OR REPLACE INTO meta(k,v) VALUES('site_fb',?)", (json.dumps(cfg, ensure_ascii=False),), commit=True)
+    else:
+        _q("DELETE FROM meta WHERE k='site_fb'", commit=True)
+    _DIRTY.add("meta")
+
+
+def _parse_fb(text):
+    """Достаёт поля firebaseConfig из JS-блока или JSON (кавычки любые)."""
+    cfg = {}
+    for k in FB_KEYS:
+        m = re.search(r"""["']?%s["']?\s*:\s*["']([^"'\n]+)["']""" % k, text or "")
+        if m:
+            cfg[k] = m.group(1).strip()
+    if cfg.get("projectId") and not cfg.get("authDomain"):
+        cfg["authDomain"] = cfg["projectId"] + ".firebaseapp.com"
+    return cfg
+
+
+def _fb_menu(chat):
+    cfg = get_site_fb()
+    rows = [[{"text": "✏️ Указать / заменить config", "callback_data": "so:fba"}]]
+    if cfg:
+        rows.append([{"text": "🗑 Удалить config", "callback_data": "so:fbd"}])
+    rows.append([{"text": "⬅️ Меню", "callback_data": "bt:menu"}])
+    txt = "🔥 <b>Firebase для сайта</b>\n\nСайт при запуске сам забирает эти данные у бота, в index.html их вписывать не нужно.\n\n"
+    txt += ("Сейчас: проект <b>%s</b>" % _X["esc"](cfg.get("projectId", "?"))) if cfg else "Сейчас: не задано."
+    _say(chat, txt, {"inline_keyboard": rows})
+
+
+def _fb_cb(cb, act, ans):
+    uid = cb["from"]["id"]
+    if uid not in set(_X["admin_ids"]()):
+        return ans("Только для администратора", True)
+    ans("")
+    if act == "fbl":
+        FB_WAIT.pop(uid, None)
+        return _fb_menu(uid)
+    if act == "fba":
+        FB_WAIT[uid] = time.time()
+        return _say(uid, "Отправьте <b>одним сообщением</b> блок <code>firebaseConfig</code> из консоли Firebase "
+                         "(Project settings → Your apps → Web app). Нужны минимум apiKey, projectId, appId.",
+                    {"inline_keyboard": [[{"text": "Отмена", "callback_data": "so:fbl"}]]})
+    if act == "fbd":
+        _set_site_fb(None)
+        return _fb_menu(uid)
 
 
 def _set_channels(lst):
@@ -622,7 +685,22 @@ def _channels_cb(cb, act, arg, ans):
 
 
 def on_message(chat, m):
-    """Ждём канал от админа. True — сообщение обработано."""
+    """Ждём канал или firebaseConfig от админа. True — сообщение обработано."""
+    if chat in FB_WAIT and chat in set(_X["admin_ids"]()):
+        cfg = _parse_fb(m.get("text") or "")
+        miss = [k for k in ("apiKey", "projectId", "appId") if not cfg.get(k)]
+        if miss:
+            _say(chat, "Не нашёл поля: %s. Пришлите блок firebaseConfig целиком." % ", ".join(miss))
+            return True
+        _set_site_fb(cfg)
+        FB_WAIT.pop(chat, None)
+        try:
+            _tg("deleteMessage", chat_id=chat, message_id=m.get("message_id"))
+        except Exception:
+            pass
+        _say(chat, "✅ Firebase для сайта сохранён: проект <b>%s</b>. Обновите сайт." % _X["esc"](cfg["projectId"]))
+        _fb_menu(chat)
+        return True
     if chat not in CH_WAIT or chat not in set(_X["admin_ids"]()):
         return False
     ref = None
@@ -869,6 +947,9 @@ def handle(method, path, headers, raw):
         m = _q("SELECT COUNT(*) c FROM orders", one=True)["c"]
         return 200, {"ok": True, "users": n, "orders": m, "backup": bool(SHOP_REPO and SHOP_TOKEN), "private": _ST["private"],
                      "bot": _X["bot_username"]()}
+    if method == "GET" and path == "/api/site-config":
+        cfg = get_site_fb()
+        return (200, {"ok": True, "config": cfg}) if cfg else (200, {"ok": False})
     if method != "POST":
         return 404, {"ok": False, "error": "not found"}
     try:
@@ -1024,7 +1105,7 @@ def _dump(key):
         return ("data/users.json", [dict(r) for r in _q("SELECT * FROM users ORDER BY tg_id")])
     if key == "meta":
         r = _q("SELECT v FROM meta WHERE k='seq'", one=True)
-        return ("data/meta.json", {"seq": int(r["v"]) if r else 1000, "channels": get_channels()})
+        return ("data/meta.json", {"seq": int(r["v"]) if r else 1000, "channels": get_channels(), "site_fb": get_site_fb()})
     mon = key.split(":", 1)[1]
     rows = [dict(r) for r in _q("SELECT * FROM orders ORDER BY created")]
     return ("data/orders-%s.json" % mon, [r for r in rows if _month(r["created"]) == mon])
@@ -1084,6 +1165,8 @@ def restore_if_empty():
                        (o["id"], o["tg_id"], o["status"], o["created"], o["updated"], o["data"]))
             elif f["name"] == "meta.json":
                 _q("INSERT OR REPLACE INTO meta(k,v) VALUES('seq',?)", (str(data.get("seq", 1000)),))
+                if data.get("site_fb"):
+                    _q("INSERT OR REPLACE INTO meta(k,v) VALUES('site_fb',?)", (json.dumps(data["site_fb"], ensure_ascii=False),))
                 if data.get("channels"):
                     _q("INSERT OR REPLACE INTO meta(k,v) VALUES('channels',?)", (json.dumps(data["channels"], ensure_ascii=False),))
         with _L:
