@@ -19,12 +19,18 @@ Firebase для них не используется — клиенты беру
   * pull_stats(db)                — раз в 10 минут переносит счётчики сайта (stats/productCounters, stats/productRatings) в товары;
   * flush()                       — коммит в GitHub: срочные правки через ~45 сек, счётчики/рейтинг — не чаще раза в час.
 
+  * страницы товаров для Google     — на каждый товар бот создаёт p/<id>.html (название, цена, фото, описание, разметка Product)
+                                      и sitemap.xml со всеми товарами. Нужна переменная SITE_URL (https://ваш-домен).
+
 Настройки (переменные окружения ИЛИ файл catalog_config.json рядом с bot.py):
     GH_TOKEN   — GitHub fine-grained token, права Contents: Read and write на репозиторий сайта
     GH_REPO    — например  MyName/Korvon.shop
     GH_BRANCH  — ветка GitHub Pages (по умолчанию main)
+    SITE_URL   — адрес сайта, например https://korvontj.shop (для страниц товаров и sitemap.xml)
+    CURRENCY   — валюта цен для Google (по умолчанию TJS)
 """
-import os, json, re, time, base64, threading, logging, html
+import os, json, re, time, base64, threading, logging, html, copy, hashlib
+import urllib.parse
 import requests
 
 log = logging.getLogger("catalog_sync")
@@ -50,6 +56,10 @@ DEBOUNCE = 45          # сек: срочные правки (товар, ост
 SOFT_EVERY = 3600      # сек: счётчики просмотров / рейтинг коммитим не чаще
 STATS_EVERY = 600      # сек: как часто читать stats/* из Firestore (2 чтения)
 CHUNK = 25             # файлов фото в одном коммите
+PAGES_DIR = "p"        # папка страниц товаров для поисковиков
+SEO_CHUNK = 80         # страниц в одном коммите
+SITEMAP_PATH = "sitemap.xml"
+CURRENCY = _c("CURRENCY", "TJS")
 
 # Поля товара, которые попадают в catalog.json (как раньше на сайте)
 LITE_FIELDS = ['name', 'price', 'oldPrice', 'optPrice', 'inStock', 'stockQty', 'sellerId', 'sizes', 'colors', 'sizePrices',
@@ -59,7 +69,8 @@ LITE_FIELDS = ['name', 'price', 'oldPrice', 'optPrice', 'inStock', 'stockQty', '
                'hidden', 'expiresAt', 'migratedFrom', 'deliveryDays', 'sku', 'barcode']
 
 STATE = {"started": time.time(), "commits": 0, "fails": 0, "ok_at": 0, "err": "", "err_at": 0, "dur": 0.0,
-         "stats_at": 0, "img_bytes": 0, "loaded": False, "last_msg": ""}
+         "stats_at": 0, "img_bytes": 0, "loaded": False, "last_msg": "", "seo_pages": 0, "seo_at": 0, "seo_err": ""}
+_seo_pending = True        # при запуске и по /catalog sync сверяем страницы товаров с GitHub
 
 DATA = {"v": 2, "ts": 0, "catalogs": [], "subcatalogs": [], "products": []}
 _P = {}                      # id -> товар (тот же объект, что и в DATA["products"])
@@ -359,8 +370,191 @@ def clear_all():
         _gh_commit({CATALOG_PATH: empty}, chunks[-1] if chunks else [], "catalog: полная очистка")
         _hard_at, _soft = 0.0, False
         STATE.update(commits=STATE["commits"] + 1, ok_at=time.time(), err="", img_bytes=0)
+    try:
+        with COMMIT_LOCK:
+            _seo_sync([])
+    except Exception as e:
+        log.warning("clear_all: страницы товаров не очищены: %s", e)
     log.warning("catalog_sync: каталог в GitHub полностью очищен (%s товаров, %s фото)", n[0], len(imgs))
     return n + (len(imgs),)
+
+
+# ───────────── страницы товаров для Google ─────────────
+def _site():
+    u = _c("SITE_URL").strip().rstrip("/")
+    return ("https://" + u) if u and not u.lower().startswith("http") else u
+
+
+def _abs(site, path):
+    path = str(path or "")
+    if path.startswith("http://") or path.startswith("https://"):
+        return path
+    return site + "/" + urllib.parse.quote(path.lstrip("/"), safe="/")
+
+
+def _txt(v, n=0, tags=True):
+    t = str(v or "")
+    if tags:
+        t = re.sub(r"<[^>]+>", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t[:n].rstrip() if n else t
+
+
+def _visible(p):
+    return bool(p.get("id")) and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", str(p["id"])) and p.get("active") is not False \
+        and not p.get("hidden") and p.get("name")
+
+
+def _price_num(v):
+    try:
+        x = float(v)
+        return x if x > 0 else None
+    except Exception:
+        return None
+
+
+def _page(p, site):
+    pid = str(p["id"])
+    name = _txt(p.get("name"), 120, tags=False)
+    url = "%s/%s/%s.html" % (site, PAGES_DIR, pid)
+    app = "%s/?product=%s" % (site, urllib.parse.quote(pid))
+    desc = _txt(p.get("desc") or p.get("description") or p.get("subtitle"))
+    chars = []
+    for c in (p.get("characteristics") or []):
+        if isinstance(c, dict) and c.get("key") and c.get("value") is not None:
+            chars.append((_txt(c["key"], 80), _txt(c["value"], 200)))
+    price = _price_num(p.get("price"))
+    old = _price_num(p.get("oldPrice"))
+    imgs = [_abs(site, x) for x in (p.get("images") or []) if isinstance(x, str) and x and not x.startswith("data:")][:6]
+    in_stock = p.get("inStock") is not False and not (p.get("stockQty") is not None and int(p.get("stockQty") or 0) <= 0)
+    brand = _txt(p.get("brand"), 60)
+    short = desc or ("%s%s" % (name, (" — " + brand) if brand else ""))
+    meta_desc = _txt("%s. %s%s" % (name, ("Цена %s %s. " % (("%g" % price), CURRENCY)) if price else "", short), 158)
+    title = "%s — купить в Таджикистане | KORVON.SHOP" % (name if len(name) <= 60 else name[:57] + "...")
+    ld = {"@context": "https://schema.org", "@type": "Product", "name": name, "url": url}
+    if imgs:
+        ld["image"] = imgs
+    if desc:
+        ld["description"] = desc[:500]
+    if brand:
+        ld["brand"] = {"@type": "Brand", "name": brand}
+    if p.get("articul") or p.get("sku"):
+        ld["sku"] = _txt(p.get("articul") or p.get("sku"), 60)
+    if price:
+        ld["offers"] = {"@type": "Offer", "url": url, "priceCurrency": CURRENCY, "price": "%g" % price,
+                        "availability": "https://schema.org/InStock" if in_stock else "https://schema.org/OutOfStock",
+                        "seller": {"@type": "Organization", "name": "KORVON.SHOP"}}
+    ld_s = json.dumps(ld, ensure_ascii=False).replace("</", "<\\/")
+    e = html.escape
+    rows = "".join("<tr><th>%s</th><td>%s</td></tr>" % (e(k), e(v)) for k, v in chars)
+    price_html = ""
+    if price:
+        price_html = '<div class="pr">%s <small>%s</small>%s</div>' % (e("%g" % price), e(CURRENCY),
+                                                                        (' <s>%s</s>' % e("%g" % old)) if old and old > price else "")
+    return """<!DOCTYPE html>
+<html lang="ru"><head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>%(title)s</title>
+<meta name="description" content="%(mdesc)s">
+<link rel="canonical" href="%(url)s">
+<meta name="robots" content="index, follow, max-image-preview:large">
+<meta property="og:type" content="product">
+<meta property="og:site_name" content="KORVON.SHOP">
+<meta property="og:title" content="%(title)s">
+<meta property="og:description" content="%(mdesc)s">
+<meta property="og:url" content="%(url)s">
+%(og_img)s<link rel="icon" href="/favicon.ico">
+<script type="application/ld+json">%(ld)s</script>
+<style>
+body{margin:0;font-family:-apple-system,Segoe UI,Roboto,sans-serif;background:#0b0b0b;color:#f3ead2;line-height:1.55}
+.w{max-width:720px;margin:0 auto;padding:18px}
+a{color:#e8b64a}.top{display:flex;align-items:center;gap:10px;font-weight:800;margin-bottom:14px}
+.top img{width:36px;height:36px;border-radius:9px}
+h1{font-size:22px;margin:10px 0}.pr{font-size:26px;font-weight:800;color:#e8b64a;margin:8px 0}.pr small{font-size:15px}.pr s{font-size:15px;color:#999;margin-left:6px}
+.g{display:flex;gap:8px;overflow-x:auto}.g img{height:260px;border-radius:12px;background:#151515;flex:none;max-width:100%%}
+.btn{display:block;text-align:center;background:linear-gradient(135deg,#f5d27a,#c98f1a);color:#1a1200;font-weight:800;padding:14px;border-radius:12px;text-decoration:none;margin:16px 0}
+table{border-collapse:collapse;width:100%%}th,td{text-align:left;padding:7px 8px;border-bottom:1px solid #2a2a2a;font-size:14px}th{color:#b9ad8a;font-weight:600;width:42%%}
+.st{color:%(stc)s;font-weight:700;font-size:14px}
+</style></head><body><div class="w">
+<div class="top"><img src="/icon-192.png" alt="KORVON.SHOP"><a href="/" style="text-decoration:none;color:inherit">KORVON.SHOP</a></div>
+<h1>%(h1)s</h1>
+%(gal)s%(price)s<div class="st">%(stt)s</div>
+<a class="btn" href="%(app)s">Открыть в магазине и заказать</a>
+%(desc)s%(table)s
+<p style="margin-top:22px"><a href="/">← Все товары KORVON.SHOP</a></p>
+</div></body></html>
+""" % {"title": e(title), "mdesc": e(meta_desc), "url": e(url), "app": e(app), "ld": ld_s,
+       "og_img": ('<meta property="og:image" content="%s">\n' % e(imgs[0])) if imgs else "",
+       "h1": e(name), "stc": "#5ad17b" if in_stock else "#e5484d", "stt": "В наличии" if in_stock else "Нет в наличии",
+       "gal": ('<div class="g">%s</div>' % "".join('<img src="%s" alt="%s" loading="lazy">' % (e(x), e(name)) for x in imgs)) if imgs else "",
+       "price": price_html,
+       "desc": ("<p>%s</p>" % e(desc)) if desc else "",
+       "table": ("<h2 style=\"font-size:17px\">Характеристики</h2><table>%s</table>" % rows) if rows else ""}
+
+
+def _sitemap(site, ids):
+    urls = [site + "/"] + ["%s/%s/%s.html" % (site, PAGES_DIR, i) for i in ids]
+    return ('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+            + "".join("  <url><loc>%s</loc></url>\n" % html.escape(u) for u in urls) + "</urlset>\n")
+
+
+def _blob_sha(data):
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def _gh_commit_text(files, delete_paths, message):
+    """Небольшие текстовые файлы (страницы, sitemap) прямо в дерево, без отдельных запросов на каждый blob."""
+    head = _gh("GET", "/git/ref/heads/" + GH_BRANCH)["object"]["sha"]
+    base_tree = _gh("GET", "/git/commits/%s" % head)["tree"]["sha"]
+    entries = [{"path": p, "mode": "100644", "type": "blob", "content": d.decode("utf-8")} for p, d in files.items()]
+    entries += [{"path": p, "mode": "100644", "type": "blob", "sha": None} for p in delete_paths]
+    if not entries:
+        return
+    tree = _gh("POST", "/git/trees", json={"base_tree": base_tree, "tree": entries})
+    commit = _gh("POST", "/git/commits", json={"message": message, "tree": tree["sha"], "parents": [head]})
+    _gh("PATCH", "/git/refs/heads/" + GH_BRANCH, json={"sha": commit["sha"]})
+
+
+def _seo_sync(prods):
+    """Сверяет страницы товаров и sitemap.xml в GitHub с каталогом; коммитит только изменившееся. Возвращает число страниц."""
+    site = _site()
+    if not site:
+        STATE["seo_err"] = "не задан SITE_URL"
+        return 0
+    want = {}
+    for p in prods:
+        if _visible(p):
+            want["%s/%s.html" % (PAGES_DIR, p["id"])] = _page(p, site).encode("utf-8")
+    ids = sorted(k[len(PAGES_DIR) + 1:-5] for k in want)
+    want[SITEMAP_PATH] = _sitemap(site, ids).encode("utf-8")
+    head = _gh("GET", "/git/ref/heads/" + GH_BRANCH)["object"]["sha"]
+    tree = _gh("GET", "/git/trees/%s?recursive=1" % head)
+    have = {t["path"]: t["sha"] for t in tree.get("tree", []) if t["path"].startswith(PAGES_DIR + "/") or t["path"] == SITEMAP_PATH}
+    changed = [(p, d) for p, d in want.items() if have.get(p) != _blob_sha(d)]
+    stale = [p for p in have if p.startswith(PAGES_DIR + "/") and p not in want]
+    STATE["seo_pages"], STATE["seo_at"], STATE["seo_err"] = len(ids), time.time(), ""
+    if not changed and not stale:
+        return len(ids)
+    parts = [dict(changed[i:i + SEO_CHUNK]) for i in range(0, len(changed), SEO_CHUNK)] or [{}]
+    for k, part in enumerate(parts):
+        last = k == len(parts) - 1
+        _gh_commit_text(part, stale if last else [], "seo: страницы товаров (%d)" % (len(part) + (len(stale) if last else 0)))
+    log.info("catalog_sync: страницы для Google: %d товаров, обновлено %d, удалено %d", len(ids), len(changed), len(stale))
+    return len(ids)
+
+
+def seo_publish():
+    """Принудительная сверка страниц товаров (запуск бота, /catalog sync)."""
+    try:
+        with COMMIT_LOCK:
+            with _DL:
+                prods = copy.deepcopy(DATA["products"])
+            return _seo_sync(prods)
+    except Exception as e:
+        STATE["seo_err"] = str(e)[:300]
+        log.exception("seo_publish")
+        return -1
 
 
 # ───────────── остатки по заказам ─────────────
@@ -430,6 +624,7 @@ def flush(images_only=False):
                 return False
             cat_bytes = json.dumps(dict(DATA, ts=int(time.time() * 1000)), ensure_ascii=False, separators=(",", ":")).encode("utf-8") if need_cat else None
             n_prod = len(DATA["products"])
+            seo_prods = copy.deepcopy(DATA["products"]) if need_cat else None
         t0 = time.time()
         try:
             items = list(files.items())
@@ -461,17 +656,26 @@ def flush(images_only=False):
         STATE.update(commits=STATE["commits"] + 1, ok_at=time.time(), err="", dur=time.time() - t0)
         if cat_bytes:
             _last_commit = time.time()
+            try:
+                _seo_sync(seo_prods)       # страницы товаров для Google: только изменившиеся
+            except Exception as e:
+                STATE["seo_err"] = str(e)[:300]
+                log.warning("seo sync: %s", e)
         return True
 
 
 # ───────────── фоновый цикл ─────────────
 def _loop():
+    global _seo_pending
     last_stats = 0.0
     while True:
         _wake.wait(timeout=30)
         _wake.clear()
         chats = []
         try:
+            if _seo_pending:
+                _seo_pending = False
+                seo_publish()
             with _DL:
                 chats, _force_chats[:] = list(_force_chats), []
             if _db is not None and time.time() - last_stats >= STATS_EVERY:
@@ -501,6 +705,8 @@ def _loop():
 
 def request_sync(chat=None, full=False):
     """Опубликовать прямо сейчас (команда /catalog sync). Результат придёт в чат."""
+    global _seo_pending
+    _seo_pending = True
     with _DL:
         if chat:
             _force_chats.append(chat)
@@ -533,6 +739,11 @@ def report(db=None):
     L.append("⏳ Ждёт публикации: %s" % ("да, изменений: %d" % pend if pend else "нет"))
     L.append("🖼 Фото в GitHub: %.1f МБ" % (STATE["img_bytes"] / 1048576.0))
     L.append("📊 Счётчики сайта прочитаны: %s" % _ago(STATE["stats_at"]))
+    if not _site():
+        L.append("🔎 Страницы товаров для Google: ⚠️ не задан SITE_URL")
+    else:
+        L.append("🔎 Страницы товаров для Google: %d (проверено %s)%s" % (
+            STATE["seo_pages"], _ago(STATE["seo_at"]), (" ⚠️ <code>%s</code>" % html.escape(STATE["seo_err"][:150])) if STATE["seo_err"] else ""))
     if STATE["err"]:
         L.append("⚠️ Последняя ошибка (%s): <code>%s</code>" % (_ago(STATE["err_at"]), html.escape(STATE["err"][:200])))
     else:
