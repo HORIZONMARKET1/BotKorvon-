@@ -255,6 +255,8 @@ def pay_instruction(o):
 
 # ───────────── /start ─────────────
 def on_start(chat, user, arg):
+    if arg == "reg" and shop_api:   # кнопка «Открыть Telegram» на сайте: регистрация клиента
+        return shop_api.reg_start(chat, user)
     if arg[:2] in ("p_", "o_") and shop_api:   # кнопки из поста в канале: «Посмотреть» / «Заказать»
         return shop_api.deeplink(chat, user, arg)
     if arg.startswith("pay_"):
