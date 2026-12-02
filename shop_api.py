@@ -887,6 +887,20 @@ def _qo_cancel(chat):
     QO.pop(chat, None)
 
 
+def reg_start(chat, user):
+    """/start reg — кнопка «Регистрация» (мини-апп магазина откроется на экране «Привязать аккаунт»)."""
+    site = _site_url()
+    wa = lambda text, url: {"inline_keyboard": [[{"text": text, "web_app": {"url": url}}]]} if url.lower().startswith("https://") else None
+    u = user_by_tg(chat)
+    if u:
+        return _say(chat, "✅ Этот Telegram уже привязан к магазину.\nЛогин: <code>%s</code>\nС этим логином и паролем можно входить на сайт в браузере и в приложение."
+                    % _X["esc"](u["login"] or ""), wa("🛍 Открыть магазин", site + "/") if site else None)
+    mk = wa("📝 Регистрация", site + "/?reg=1") if site else None
+    if not mk:
+        return _say(chat, "Регистрация временно недоступна. Попробуйте позже.")
+    return _say(chat, "👋 <b>Регистрация в KORVON.SHOP</b>\n\nНажмите кнопку «Регистрация» ниже, затем «Привязать аккаунт» и заполните данные: ФИО, телефон, адрес, логин и пароль.\n\nС этим логином и паролем вы сможете входить и на сайт в браузере, и в приложение.", mk)
+
+
 def deeplink(chat, user, arg):
     """/start p_<id> — открыть товар в мини-аппе; /start o_<id> — оформить заказ прямо в боте."""
     import catalog_sync
@@ -901,7 +915,7 @@ def deeplink(chat, user, arg):
         return _say(chat, "<b>%s</b>\n💰 %s" % (_X["esc"](p.get("name") or ""), _money(p.get("price") or 0)), mk)
     u = user_by_tg(chat)
     if not u:
-        mk = wa("📝 Зарегистрироваться", site + "/") if site else None
+        mk = wa("📝 Зарегистрироваться", site + "/?reg=1") if site else None
         return _say(chat, "Чтобы оформить заказ, сначала зарегистрируйтесь в магазине: нажмите кнопку, затем «Регистрация» → «Привязать аккаунт». После этого вернитесь и нажмите «Заказать» ещё раз." if mk
                     else "Чтобы оформить заказ, сначала зарегистрируйтесь в мини-приложении магазина.", mk)
     QO[chat] = {"pid": pid, "size": None if p.get("sizes") else "", "color": None if p.get("colors") else "", "qty": None}
@@ -1056,7 +1070,7 @@ def handle(method, path, headers, raw):
         except sqlite3.IntegrityError:
             return 409, {"ok": False, "error": "Логин уже занят или аккаунт уже есть"}
         _DIRTY.add("users")
-        _X["say"](tg_id, "✅ <b>Аккаунт привязан к вашему Telegram.</b>\nЛогин: <code>%s</code>\nЗаказы и уведомления о них будут приходить сюда." % _X["esc"](login))
+        _X["say"](tg_id, "✅ <b>Аккаунт привязан к вашему Telegram.</b>\nЛогин: <code>%s</code>\nЗаказы и уведомления о них будут приходить сюда.\n\nС этим логином и паролем можно входить на сайт в браузере и в приложение." % _X["esc"](login))
         return 200, {"ok": True, "user": _public_user(user_by_tg(tg_id)), "token": make_token(tg_id)}
 
     if path == "/api/admin/publish":                 # кнопка «Публикация товаров» в админке сайта (только админ бота, вход из Telegram)
