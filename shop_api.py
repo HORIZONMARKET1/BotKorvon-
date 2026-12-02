@@ -72,6 +72,10 @@ def _open():
     CREATE INDEX IF NOT EXISTS ix_orders_tg ON orders(tg_id);
     CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
     """)
+    try:
+        _conn.execute("ALTER TABLE users ADD COLUMN notify INTEGER DEFAULT 0")   # подписка на новинки
+    except Exception:
+        pass
     _conn.commit()
 
 
@@ -111,7 +115,8 @@ def user_by_login(login):
 def _public_user(u):
     return {"tg_id": u["tg_id"], "docId": "tg%s" % u["tg_id"], "login": u["login"], "fio": u["fio"] or u["tg_name"] or "",
             "phone": u["phone"] or "", "fullPhone": u["phone"] or "", "address": u["address"] or "", "role": "client",
-            "username": u["username"] or "", "bonusBalance": 0, "viaApi": True}
+            "username": u["username"] or "", "bonusBalance": 0, "viaApi": True,
+            "notify": bool(u["notify"]) if "notify" in u.keys() else False}
 
 
 def _hash(pw, salt):
@@ -776,6 +781,34 @@ def post_to_channels(p):
     return done
 
 
+def notify_subscribers(p):
+    """Личное сообщение подписчикам: фото, название, цена и кнопка «Посмотреть» (открывает мини-приложение)."""
+    rows = _q("SELECT tg_id FROM users WHERE notify=1")
+    if not rows:
+        return 0
+    esc = _X["esc"]
+    view, _o = _links(p["id"])
+    cap = "🆕 <b>Новинка!</b>\n\n<b>%s</b>\n\n💰 %s" % (esc(p.get("name") or ""), _money(p.get("price") or 0))
+    markup = {"inline_keyboard": [[{"text": "👁 Посмотреть", "url": view}]]}
+    img = (p.get("images") or [None])[0]
+    photo = _photo_bytes({"img": img}) if isinstance(img, str) else None
+    n = 0
+    for r in rows:
+        try:
+            if photo:
+                rr = requests.post("https://api.telegram.org/bot%s/sendPhoto" % _X["token"],
+                                   data={"chat_id": r["tg_id"], "caption": cap, "parse_mode": "HTML", "reply_markup": json.dumps(markup)},
+                                   files={"photo": ("p.jpg", photo)}, timeout=60)
+                ok = rr.status_code == 200
+            else:
+                ok = _tg("sendMessage", chat_id=r["tg_id"], text=cap, parse_mode="HTML", reply_markup=markup) is not None
+            n += 1 if ok else 0
+        except Exception:
+            log.exception("notify_subscribers")
+        time.sleep(0.06)    # не упираться в лимит Telegram (~30 сообщений/сек)
+    return n
+
+
 def announce(pid):
     """Вызывается ботом при создании НОВОГО товара (не при импорте)."""
     def run():
@@ -784,6 +817,7 @@ def announce(pid):
             p = catalog_sync.get_product(pid)
             if p:
                 post_to_channels(p)
+                notify_subscribers(p)
         except Exception:
             log.exception("announce")
     threading.Thread(target=run, daemon=True).start()
@@ -1037,6 +1071,14 @@ def handle(method, path, headers, raw):
 
     if path == "/api/profile":
         sets, args = [], []
+        if "login" in body:
+            lg = str(body["login"]).strip()
+            if not re.match(r"^[A-Za-z0-9_.-]{3,32}$", lg):
+                return 400, {"ok": False, "error": "Логин: 3–32 символа, латиница, цифры, _ . -"}
+            ex = _q("SELECT tg_id FROM users WHERE login=? COLLATE NOCASE", (lg,), one=True)
+            if ex and ex["tg_id"] != tg_id:
+                return 409, {"ok": False, "error": "Этот логин уже занят"}
+            sets.append("login=?"); args.append(lg)
         for k, lim in (("fio", 80), ("phone", 30), ("address", 300)):
             if k in body:
                 sets.append("%s=?" % k)
@@ -1051,6 +1093,14 @@ def handle(method, path, headers, raw):
             _q("UPDATE users SET %s, updated=? WHERE tg_id=?" % ",".join(sets), args + [int(time.time()), tg_id], commit=True)
             _DIRTY.add("users")
         return 200, {"ok": True, "user": _public_user(user_by_tg(tg_id))}
+
+    if path == "/api/notify":
+        _q("UPDATE users SET notify=?, updated=? WHERE tg_id=?", (1 if body.get("on") else 0, int(time.time()), tg_id), commit=True)
+        _DIRTY.add("users")
+        dm = True
+        if body.get("on"):
+            dm = _tg("sendMessage", chat_id=tg_id, text="🔔 Готово! Новинки магазина будут приходить сюда: фото, название, цена и кнопка «Посмотреть».") is not None
+        return 200, {"ok": True, "notify": bool(body.get("on")), "dm": dm}
 
     if path == "/api/order":
         return create_order(tg_id, body)
@@ -1163,8 +1213,8 @@ def restore_if_empty():
             _SHA[f["path"]] = f["sha"]
             if f["name"] == "users.json":
                 for u in data:
-                    _q("INSERT OR REPLACE INTO users(tg_id,login,salt,ph,fio,phone,address,tg_name,username,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                       tuple(u.get(k) for k in ("tg_id", "login", "salt", "ph", "fio", "phone", "address", "tg_name", "username", "created", "updated")))
+                    _q("INSERT OR REPLACE INTO users(tg_id,login,salt,ph,fio,phone,address,tg_name,username,created,updated,notify) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                       tuple(u.get(k) for k in ("tg_id", "login", "salt", "ph", "fio", "phone", "address", "tg_name", "username", "created", "updated")) + (int(u.get("notify") or 0),))
             elif f["name"].startswith("orders-"):
                 for o in data:
                     _q("INSERT OR REPLACE INTO orders(id,tg_id,status,created,updated,data) VALUES(?,?,?,?,?,?)",
