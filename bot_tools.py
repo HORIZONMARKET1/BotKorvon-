@@ -940,6 +940,85 @@ def api_save_product(tg_id, body):
     return 200, res
 
 
+def api_catalog(tg_id, body):
+    """Каталоги и подкаталоги из приложения (только админ). op: new_cat | new_sub | edit_cat | edit_sub | del_cat | del_sub.
+    edit_*: меняются только присланные поля (name, image, tgTopicLink; у подкаталога ещё catalogId — перенос вместе с товарами)."""
+    r, _uid = role(tg_id)
+    if r != "admin":
+        return 403, {"ok": False, "error": "Каталоги может менять только администратор."}
+    if not cs.ready() or not cs.STATE["loaded"]:
+        return 503, {"ok": False, "error": "Хранилище GitHub не настроено или недоступно (GH_TOKEN / GH_REPO)."}
+    op, oid = _s(body.get("op"), 20), _s(body.get("id"), 80)
+    st, files = {"bad": 0, "dl_fail": 0}, {}
+    try:
+        if op in ("new_cat", "new_sub"):
+            name = _s(body.get("name"), 80)
+            if not name:
+                return 400, {"ok": False, "error": "Укажите название."}
+            cid = _s(body.get("catalogId"), 80)
+            if op == "new_sub" and not cs.get_catalog(cid):
+                return 400, {"ok": False, "error": "Каталог не найден."}
+            oid = cs.next_id()
+            img = _one_image(("c" if op == "new_cat" else "s") + oid, body.get("image"), files, st, "c") if body.get("image") else None
+            if st["bad"] or st["dl_fail"]:
+                return 400, {"ok": False, "error": "Не удалось разобрать фото — выберите его заново."}
+            if op == "new_cat":
+                obj = {"id": oid, "name": name, "image": img, "createdAt": cs._ts_now()}
+                tl = _s(body.get("tgTopicLink"), 300)
+                if tl:
+                    obj["tgTopicLink"] = tl
+                cs.put_catalog(obj, files)
+            else:
+                obj = {"id": oid, "name": name, "catalogId": cid, "image": img}
+                cs.put_sub(obj, files)
+            return 200, {"ok": True, "item": obj}
+        if op in ("edit_cat", "edit_sub"):
+            is_cat = op == "edit_cat"
+            old = cs.get_catalog(oid) if is_cat else cs.get_sub(oid)
+            if not old:
+                return 404, {"ok": False, "error": "Не найдено (возможно, удалено)."}
+            new, drop, moved = dict(old), [], 0
+            if "name" in body:
+                name = _s(body.get("name"), 80)
+                if not name:
+                    return 400, {"ok": False, "error": "Укажите название."}
+                new["name"] = name
+            if "tgTopicLink" in body:
+                tl = _s(body.get("tgTopicLink"), 300)
+                if tl:
+                    new["tgTopicLink"] = tl
+                else:
+                    new.pop("tgTopicLink", None)
+            if body.get("image"):
+                img = _one_image(("c" if is_cat else "s") + oid, body.get("image"), files, st, "c")
+                if st["bad"] or st["dl_fail"]:
+                    return 400, {"ok": False, "error": "Не удалось разобрать фото — выберите его заново."}
+                new["image"] = img
+                if old.get("image") and old["image"] != img and str(old["image"]).startswith(cs.IMG_DIR + "/"):
+                    drop = [old["image"]]
+            if not is_cat and "catalogId" in body:
+                cid = _s(body.get("catalogId"), 80)
+                if not cs.get_catalog(cid):
+                    return 400, {"ok": False, "error": "Каталог не найден."}
+                if cid != old.get("catalogId"):
+                    new["catalogId"] = cid
+                    for p in cs.products():     # у товаров каталог и подкаталог — разные поля: переносим их вместе
+                        if p.get("subcatalogId") == oid:
+                            cs.put_product(dict(p, catalogId=cid, updatedAt=cs._ts_now()), {}, [], now=False)
+                            moved += 1
+            (cs.put_catalog if is_cat else cs.put_sub)(new, files, drop)
+            return 200, {"ok": True, "item": new, "moved": moved}
+        if op in ("del_cat", "del_sub"):
+            err = cs.delete_catalog(oid) if op == "del_cat" else cs.delete_sub(oid)
+            if err:
+                return 409, {"ok": False, "error": "Нельзя удалить: %s." % err}
+            return 200, {"ok": True}
+        return 400, {"ok": False, "error": "Неизвестное действие."}
+    except Exception as e:
+        log.exception("api catalog")
+        return 500, {"ok": False, "error": "Не получилось: %s" % str(e)[:200]}
+
+
 def api_delete_product(tg_id, pid):
     pid = _s(pid, 80)
     p = cs.get_product(pid)
