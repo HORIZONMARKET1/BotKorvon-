@@ -853,7 +853,9 @@ class Web(BaseHTTPRequestHandler):
         """Магазин: клиенты и заказы (shop_api.py). CORS открыт — авторизация идёт заголовком, а не cookie."""
         try:
             n = int(self.headers.get("Content-Length", 0) or 0)
-            raw = self.rfile.read(n) if 0 < n <= 200_000 else b""
+            # сохранение товара с фото (base64) — крупнее обычных запросов; большое тело принимаем только с заголовком авторизации
+            lim = 14_000_000 if (self.path.startswith("/api/admin/product") and self.headers.get("Authorization")) else 200_000
+            raw = self.rfile.read(n) if 0 < n <= lim else b""
             if shop_api is None:
                 code, res = 503, {"ok": False, "error": "shop api off"}
             else:
