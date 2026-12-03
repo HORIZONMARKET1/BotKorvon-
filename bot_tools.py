@@ -753,6 +753,212 @@ def _ai_job(chat, s, overwrite_cat=False):
 
 
 # ───────────────────────── сохранение товара ─────────────────────────
+def _after_save(pid, p, old):
+    """Уведомления после сохранения: общие для бота и для приложения."""
+    if old:
+        if old.get("price") is not None and p.get("price") is not None and p["price"] < old["price"]:
+            _hook("watchers", pid, "price", p, old)
+        if old.get("inStock") is False and p.get("inStock"):
+            _hook("watchers", pid, "stock", p, old)
+    else:
+        _hook("promo_enqueue", pid)
+        _hook("channel_post", pid)
+
+
+# ───────────── сохранение товара из приложения (админка сайта → /api/admin/product) ─────────────
+API_MAX_PHOTOS = 10
+
+
+def _s(v, n):
+    return str(v).strip()[:n] if v is not None else ""
+
+
+def _opt_num(v):
+    if v in (None, "", False):
+        return None
+    x = _num(v)
+    return x if (x is not None and x >= 0) else None
+
+
+def api_save_product(tg_id, body):
+    """Создать/изменить товар по запросу из приложения. Права как в боте: админ — любые товары, продавец — свои.
+    body: {id?, ...поля товара}. При правке меняются только присланные поля (можно прислать {id, inStock} и т.п.).
+    Возвращает (код, dict)."""
+    r, uid = role(tg_id)
+    if r not in ("admin", "seller"):
+        return 403, {"ok": False, "error": "Только для администратора и продавцов бота."}
+    if not cs.ready() or not cs.STATE["loaded"]:
+        return 503, {"ok": False, "error": "Хранилище GitHub не настроено или недоступно (GH_TOKEN / GH_REPO)."}
+    pid = _s(body.get("id"), 80)
+    old = cs.get_product(pid) if pid else None
+    if pid and not old:
+        return 404, {"ok": False, "error": "Товар не найден (возможно, удалён)."}
+    if old and not _can_edit(tg_id, old):
+        return 403, {"ok": False, "error": "Это не ваш товар."}
+    st = {"bad": 0, "dl_fail": 0}
+    files = {}
+    p = dict(old) if old else {}
+    has = lambda k: k in body
+
+    if not old or has("name"):
+        name = _s(body.get("name"), 150)
+        if not name:
+            return 400, {"ok": False, "error": "Укажите название товара."}
+        p["name"] = name
+    if not old or has("price"):
+        price = _num(body.get("price"))
+        if price is None or price <= 0:
+            return 400, {"ok": False, "error": "Укажите цену числом больше нуля."}
+        p["price"] = price
+    for k in ("oldPrice", "optPrice"):
+        if has(k):
+            p[k] = _opt_num(body.get(k)) or None
+    for k, n in (("brand", 100), ("articul", 100), ("promoLabel", 100)):
+        if has(k):
+            p[k] = _s(body.get(k), n) or None
+    if has("desc"):
+        p["desc"] = _s(body.get("desc"), 4000)
+    if has("characteristics"):
+        ch = []
+        for c in (body.get("characteristics") or [])[:40]:
+            if isinstance(c, dict) and _s(c.get("key"), 80) and _s(c.get("value"), 200):
+                ch.append({"key": _s(c["key"], 80), "value": _s(c["value"], 200)})
+        p["characteristics"] = ch
+    for k in ("colors", "sizes"):
+        if has(k):
+            p[k] = [_s(x, 40) for x in (body.get(k) or [])[:30] if _s(x, 40)]
+    if has("sizePrices"):
+        sp = body.get("sizePrices")
+        out = {}
+        if isinstance(sp, dict):
+            for kk, vv in list(sp.items())[:30]:
+                v = _opt_num(vv)
+                if v:
+                    out[_s(kk, 40)] = v
+        p["sizePrices"] = out or None
+    if has("wholesale"):
+        w = body.get("wholesale")
+        if isinstance(w, dict) and w.get("enabled"):
+            p["wholesale"] = {"enabled": True, "desc": _s(w.get("desc"), 500), "price": _opt_num(w.get("price")) or 0,
+                              "minQty": max(1, int(_opt_num(w.get("minQty")) or 1))}
+        else:
+            p["wholesale"] = None
+    if has("catalogId") or not old:
+        cat = _s(body.get("catalogId"), 80)
+        if not cs.get_catalog(cat):
+            return 400, {"ok": False, "error": "Выберите каталог товара."}
+        p["catalogId"] = cat
+        sub = _s(body.get("subcatalogId"), 80)
+        p["subcatalogId"] = sub if (sub and (cs.get_sub(sub) or {}).get("catalogId") == cat) else ""
+    if has("stockQty"):
+        q = _opt_num(body.get("stockQty"))
+        p["stockQty"] = int(q) if q is not None else None
+        p["inStock"] = (p["stockQty"] > 0) if p["stockQty"] is not None else bool(body.get("inStock", True))
+    elif has("inStock"):      # только переключатель «в наличии» (количество не трогаем)
+        p["inStock"] = bool(body.get("inStock"))
+    elif not old:
+        p["stockQty"], p["inStock"] = None, True
+
+    # «Под заказ» (доставка из Москвы в Таджикистан): цена за 1 шт. и штук в пачке, продажа только пачками
+    if has("preorder"):
+        po = body.get("preorder")
+        if isinstance(po, dict) and po.get("enabled"):
+            unit = _opt_num(po.get("unitPrice"))
+            pack = _opt_num(po.get("packQty"))
+            if not unit or unit <= 0:
+                return 400, {"ok": False, "error": "Под заказ: укажите цену за 1 штуку числом больше нуля."}
+            if not pack or int(pack) < 1 or int(pack) > 100000:
+                return 400, {"ok": False, "error": "Под заказ: укажите, сколько штук в одной пачке."}
+            ship, sh = {}, (po.get("ship") if isinstance(po.get("ship"), dict) else {})
+            for mth in ("air", "truck"):        # цена доставки за 1 пачку и срок; пусто = способ не предлагается
+                s_ = sh.get(mth)
+                if isinstance(s_, dict):
+                    pr = _num(s_.get("price")) if s_.get("price") not in (None, "") else None
+                    if pr is not None and pr >= 0:
+                        ship[mth] = {"price": pr, "term": _s(s_.get("term"), 60)}
+            if not ship:
+                return 400, {"ok": False, "error": "Под заказ: укажите цену доставки хотя бы для одного способа (авиа или грузовик)."}
+            p["preorder"] = {"enabled": True, "unitPrice": unit, "packQty": int(pack), "ship": ship}
+            p["price"] = unit                       # на карточке показывается цена 1 штуки
+            p["wholesale"], p["sizePrices"] = None, None
+            p["stockQty"], p["inStock"] = None, True   # остатков нет: товар привозят под заказ
+        else:
+            p["preorder"] = None
+
+    # фото: data:image/… → в GitHub, пути catalog/img/… и http-ссылки остаются; thumbs = те же файлы
+    paths = None
+    if has("images"):
+        imgs = [x for x in (body.get("images") or []) if isinstance(x, str) and x][:API_MAX_PHOTOS]
+        pid_for_files = pid or cs.next_id()
+        pid = pid_for_files
+        paths = []
+        for i, src in enumerate(imgs):
+            pth = _one_image(pid, src, files, st, "i%d" % i)
+            if pth:
+                paths.append(pth)
+        if st["bad"] or st["dl_fail"]:
+            return 400, {"ok": False, "error": "Не удалось разобрать часть фото — попробуйте выбрать их заново."}
+    if not old and not paths:
+        return 400, {"ok": False, "error": "Добавьте хотя бы одно фото."}
+    if not pid:
+        pid = cs.next_id()
+    drop = []
+    if paths is not None:
+        p["images"], p["thumbs"] = paths, list(paths)
+        if old:
+            drop = [x for x in (old.get("images") or []) + (old.get("thumbs") or []) if x not in paths]
+            if paths != (old.get("images") or []) or files:
+                p["imgHashes"] = body.get("imgHashes") if isinstance(body.get("imgHashes"), list) else []
+        else:
+            p["imgHashes"] = body.get("imgHashes") if isinstance(body.get("imgHashes"), list) else []
+    p["id"] = pid
+    p["updatedAt"] = cs._ts_now()
+    if not old:
+        p.update({"sellerId": uid or "admin", "rating": 5, "ratingCount": 0, "viewCount": 0, "cartCount": 0, "totalSold": 0,
+                  "createdAt": cs._ts_now()})
+        p.setdefault("wholesale", None)
+        p.setdefault("sizePrices", None)
+        p.setdefault("preorder", None)
+    warn = None
+    try:
+        cs.put_product(p, files, drop, now=True)
+    except Exception as e:      # данные уже в памяти бота, фоновый цикл повторит коммит сам
+        log.exception("api save product")
+        warn = "Товар принят, но GitHub пока не ответил: бот повторит публикацию сам (%s)." % str(e)[:120]
+    try:
+        _after_save(pid, p, old)
+    except Exception:
+        log.exception("after_save")
+    try:
+        _say(tg_id, "✅ Товар «%s» %s из приложения%s." % (_esc(p["name"]), "изменён" if old else "создан",
+                                                         "" if not warn else " (ожидает публикации в GitHub)"))
+    except Exception:
+        pass
+    res = {"ok": True, "id": pid, "created": not old, "name": p["name"], "images": p.get("images") or []}
+    if warn:
+        res["warn"] = warn
+    return 200, res
+
+
+def api_delete_product(tg_id, pid):
+    pid = _s(pid, 80)
+    p = cs.get_product(pid)
+    if not p:
+        return 404, {"ok": False, "error": "Товар не найден."}
+    if not _can_edit(tg_id, p):
+        return 403, {"ok": False, "error": "Это не ваш товар."}
+    try:
+        cs.delete_product(pid)
+    except Exception as e:
+        log.exception("api delete product")
+        return 200, {"ok": True, "warn": "Удалено в боте, GitHub ответит позже: %s" % str(e)[:120]}
+    try:
+        _say(tg_id, "🗑 Товар «%s» удалён из приложения." % _esc(p.get("name")))
+    except Exception:
+        pass
+    return 200, {"ok": True}
+
+
 def _save(chat, s):
     d = s["d"]
     miss = []
@@ -798,14 +1004,7 @@ def _save(chat, s):
                 p["imgHashes"] = []
             drop = [x for x in (old.get("images") or []) + (old.get("thumbs") or []) if x not in paths] if old else []
             cs.put_product(p, files, drop, now=True)
-            if old:
-                if (old.get("price") is not None and p["price"] < old["price"]):
-                    _hook("watchers", pid, "price", p, old)
-                if old.get("inStock") is False and p["inStock"]:
-                    _hook("watchers", pid, "stock", p, old)
-            else:
-                _hook("promo_enqueue", pid)
-                _hook("channel_post", pid)
+            _after_save(pid, p, old)
             _say(chat, "✅ Товар «%s» %s и опубликован в GitHub.\nНа сайте он появится через 1–3 минуты (каталог: %s)." % (
                 _esc(p["name"]), "создан" if not old else "сохранён", _esc(cs.name_of("catalogs", p["catalogId"]))))
         except Exception as e:
