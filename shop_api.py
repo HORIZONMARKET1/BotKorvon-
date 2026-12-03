@@ -46,7 +46,12 @@ TOKEN_TTL = 30 * 86400
 CUR = os.environ.get("CURRENCY", "TJS")
 
 ST_NEW, ST_ACC, ST_SENT, ST_DONE, ST_NOGOT, ST_CANCEL = "new", "accepted", "shipped", "done", "not_received", "canceled"
-ST_NAME = {ST_NEW: "⏳ Ожидание подтверждения", ST_ACC: "✅ Принят, собираем заказ", ST_SENT: "🚚 Товар в пути",
+ST_PAY = "awaiting_payment"      # заказ «под заказ» создан, ждём оплату и чек
+PAY_CARD = _c("PAY_CARD", "4444 8888 1227 1025")
+PAY_PHONES = [("+992 978117811", "DC city"), ("+992 978117811", "Alif Mobi")]
+SHIP_NAME = {"air": "Авиа", "truck": "Грузовик"}
+SHIP_ICON = {"air": "✈️", "truck": "🚚"}
+ST_NAME = {ST_PAY: "💳 Ожидает оплаты", ST_NEW: "⏳ Ожидание подтверждения", ST_ACC: "✅ Принят, собираем заказ", ST_SENT: "🚚 Товар в пути",
            ST_DONE: "🎉 Получен, заказ закрыт", ST_NOGOT: "⚠️ Клиент не получил товар", ST_CANCEL: "❌ Отменён"}
 
 _L = threading.RLock()
@@ -232,25 +237,51 @@ def _items_text(o):
     lines = []
     for it in o["items"]:
         var = ", ".join(x for x in (("размер " + it["size"]) if it.get("size") else "", ("цвет " + it["color"]) if it.get("color") else "") if x)
+        if it.get("preorder"):
+            lines.append("• 📦 %s%s — %s пач. × %s шт. = %s шт. (1 шт. — %s, пачка — %s) — %s" % (
+                esc(it["name"]), (" (%s)" % esc(var)) if var else "", it["qty"], it.get("packQty"),
+                int(it["qty"]) * int(it.get("packQty") or 0), _money(it.get("unitPrice")), _money(it["price"]), _money(it["price"] * it["qty"])))
+            continue
         lines.append("• %s%s ×%s — %s" % (esc(it["name"]), (" (%s)" % esc(var)) if var else "", it["qty"], _money(it["price"] * it["qty"])))
+    if any(it.get("preorder") for it in o["items"]):
+        lines.append("\n🚛 <i>Под заказ: доставка из Москвы в Таджикистан.</i>")
     return "\n".join(lines)
+
+
+def _ship_text(o):
+    sh = o.get("shipping")
+    if not sh:
+        return ""
+    return "\n%s Доставка: <b>%s</b> — %s%s" % (SHIP_ICON.get(sh.get("method"), "🚚"), sh.get("label") or "", _money(sh.get("cost") or 0),
+                                              (", срок: %s" % _X["esc"](sh["term"])) if sh.get("term") else "")
+
+
+def _pay_text(o):
+    return ("💳 <b>Оплата заказа №%s</b>\n\nК оплате: <b>%s</b>\n\nПеревод по номеру карты:\n<code>%s</code>\n\n"
+            "Перевод по номеру телефона:\n%s\n\nПосле оплаты, пожалуйста, отправьте чек (фото или файл) сюда, в этот чат." % (
+                o["id"], _money(o["total"]), PAY_CARD, "\n".join("<code>%s</code> — %s" % (ph, nm) for ph, nm in PAY_PHONES)))
 
 
 def client_text(o):
     esc = _X["esc"]
     st = o["status"]
-    head = {ST_NEW: "✅ <b>Ваш заказ №%s принят.</b>\nСтатус: ⏳ ожидание подтверждения",
+    head = {ST_PAY: "🧾 <b>Ваш заказ №%s оформлен.</b>\nСтатус: 💳 ожидает оплаты\n\n⚠️ Оплатите заказ: без оплаты заказ не принимается.",
+            ST_NEW: "✅ <b>Ваш заказ №%s принят.</b>\nСтатус: ⏳ ожидание подтверждения",
             ST_ACC: "✅ <b>Ваш заказ №%s принят!</b>\nМы уже собираем ваш заказ",
             ST_SENT: "🚚 <b>Заказ №%s: ваш товар в дороге.</b>\nКогда получите — нажмите «Получил»",
             ST_DONE: "🎉 <b>Заказ №%s получен.</b>\nСпасибо за покупку в KORVON.SHOP!",
             ST_NOGOT: "⚠️ <b>Заказ №%s: вы отметили, что товар не получен.</b>\nМы уже связываемся с вами",
             ST_CANCEL: "❌ <b>Заказ №%s отменён.</b>%s"}[st]
     head = head % ((o["id"], "\n" + esc(o.get("cancelReason") or "")) if st == ST_CANCEL else (o["id"],))
-    return "%s\n\n%s\n\n💰 Итого: <b>%s</b>\n📍 %s" % (head, _items_text(o), _money(o["total"]),
+    return "%s\n\n%s\n\n💰 Итого: <b>%s</b>\n📍 %s" % (head, _items_text(o) + _ship_text(o), _money(o["total"]),
                                                        esc(o.get("address") or ("Самовывоз" if o.get("receive") == "pickup" else "—")))
 
 
 def client_markup(o):
+    if o["status"] == ST_PAY:
+        return _kb([[("💳 Оплатить", "so:pay:%s" % o["id"])], [("Отменить заказ", "so:ccl:%s" % o["id"])]])
+    if o["status"] == ST_NEW and o.get("paidAt"):
+        return None                                  # оплаченный заказ клиент сам не отменяет
     if o["status"] in (ST_SENT, ST_NOGOT):
         return _kb([[("✅ Получил", "so:got:%s" % o["id"]), ("❌ Не получил", "so:nog:%s" % o["id"])]])
     if o["status"] == ST_NEW:
@@ -264,15 +295,17 @@ def admin_text(o):
     t = ("🛍 <b>Заказ №%s</b>\n👤 %s\n📞 %s\n📍 %s\n%s\n" % (o["id"], esc(o["name"]), esc(o["phone"]), esc(o.get("address") or "—"), recv))
     if o.get("note"):
         t += "💬 %s\n" % esc(o["note"])
+    if o.get("paidAt"):
+        t += "💳 Оплачено, чек получен\n"
     t += "🕒 %s\n\n%s\n\n💰 Итого: <b>%s</b>\n\nСтатус: <b>%s</b>" % (
-        datetime.fromtimestamp(o["created"], TZ).strftime("%d.%m.%Y %H:%M"), _items_text(o), _money(o["total"]), ST_NAME[o["status"]])
+        datetime.fromtimestamp(o["created"], TZ).strftime("%d.%m.%Y %H:%M"), _items_text(o) + _ship_text(o), _money(o["total"]), ST_NAME[o["status"]])
     return t
 
 
 def admin_markup(o):
     i = o["id"]
     if o["status"] == ST_NEW:
-        return _kb([[("✅ Принят", "so:acc:%s" % i), ("❌ Отменить", "so:adc:%s" % i)]])
+        return _kb([[("✅ Принят", "so:acc:%s" % i), ("❌ Отказать", "so:adc:%s" % i)]])
     if o["status"] == ST_ACC:
         return _kb([[("🚚 Отправлено", "so:snt:%s" % i), ("❌ Отменить", "so:adc:%s" % i)]])
     if o["status"] == ST_NOGOT:
@@ -305,7 +338,7 @@ def _send_album(chat, o):
         media, files = [], {}
         for i, (it, b) in enumerate(photos):
             media.append({"type": "photo", "media": "attach://f%d" % i,
-                          "caption": ("%s ×%s — %s" % (it["name"], it["qty"], _money(it["price"])))[:200]})
+                          "caption": (("%s — %s пач. по %s шт. (пачка %s)" % (it["name"], it["qty"], it.get("packQty"), _money(it["price"]))) if it.get("preorder") else ("%s ×%s — %s" % (it["name"], it["qty"], _money(it["price"]))))[:200]})
             files["f%d" % i] = ("p%d.jpg" % i, b)
         if len(photos) == 1:
             requests.post("https://api.telegram.org/bot%s/sendPhoto" % _X["token"],
@@ -394,12 +427,30 @@ def _stock(o, sign):
         import catalog_sync
         day = datetime.fromtimestamp(o["created"], TZ).strftime("%Y-%m-%d")
         for it in o["items"]:
+            if it.get("preorder"):
+                continue
             catalog_sync.apply_stock(it["productId"], sign * int(it["qty"]), day)
     except Exception:
         log.exception("stock")
 
 
+def _preorder(p):
+    """Настройки «под заказ» или None. Продажа только пачками: qty в корзине = число пачек."""
+    po = (p or {}).get("preorder")
+    if isinstance(po, dict) and po.get("enabled"):
+        try:
+            unit, pack = float(po.get("unitPrice") or 0), int(po.get("packQty") or 0)
+        except Exception:
+            return None
+        if unit > 0 and pack >= 1:
+            return {"unit": unit, "pack": pack, "packPrice": round(unit * pack, 2)}
+    return None
+
+
 def _price(p, size):
+    po = _preorder(p)
+    if po:
+        return po["packPrice"]                      # цена за пачку
     sp = p.get("sizePrices")
     if size and isinstance(sp, dict) and sp.get(size) not in (None, "", 0):
         return float(sp[size])
@@ -428,10 +479,16 @@ def create_order(tg_id, body):
         pid = str(r["productId"])
         need[pid] = need.get(pid, 0) + qty
         img = (p.get("images") or [None])[0]
-        items.append({"productId": pid, "name": p.get("name") or pid, "price": _price(p, size), "qty": qty, "size": size,
-                      "color": color, "sellerId": p.get("sellerId") or "admin", "img": img if isinstance(img, str) else None})
+        it = {"productId": pid, "name": p.get("name") or pid, "price": _price(p, size), "qty": qty, "size": size,
+              "color": color, "sellerId": p.get("sellerId") or "admin", "img": img if isinstance(img, str) else None}
+        po = _preorder(p)
+        if po:      # цена позиции = цена пачки, qty = число пачек
+            it.update(preorder=True, unitPrice=po["unit"], packQty=po["pack"])
+        items.append(it)
     for pid, q in need.items():
         p = catalog_sync.get_product(pid)
+        if _preorder(p):
+            continue            # под заказ — остатков нет
         if p.get("stockQty") is not None and int(p.get("stockQty") or 0) < q:
             return 409, {"ok": False, "error": "Недостаточно товара: %s (доступно %s)" % (p.get("name"), int(p.get("stockQty") or 0))}
     name = (body.get("name") or u["fio"] or "").strip()[:80]
@@ -440,11 +497,30 @@ def create_order(tg_id, body):
     address = (body.get("address") or u["address"] or "").strip()[:300]
     if not name or not phone or (receive == "delivery" and not address):
         return 400, {"ok": False, "error": "Укажите имя, телефон и адрес доставки"}
-    total = round(sum(i["price"] * i["qty"] for i in items), 2)
+    ship = None
+    if any(i.get("preorder") for i in items):       # под заказ: обязателен способ доставки (авиа / грузовик)
+        mth = body.get("shipMethod")
+        if mth not in SHIP_NAME:
+            return 400, {"ok": False, "error": "Выберите способ доставки: авиа или грузовик"}
+        cost, terms = 0.0, []
+        for i in items:
+            if not i.get("preorder"):
+                continue
+            pp = catalog_sync.get_product(i["productId"])
+            s_ = (((pp.get("preorder") or {}).get("ship")) or {}).get(mth)
+            if not isinstance(s_, dict) or s_.get("price") is None:
+                return 400, {"ok": False, "error": "Для товара «%s» нет доставки способом «%s»" % (i["name"], SHIP_NAME[mth])}
+            cost += float(s_["price"]) * i["qty"]
+            tm = str(s_.get("term") or "").strip()
+            if tm and tm not in terms:
+                terms.append(tm)
+        ship = {"method": mth, "label": SHIP_NAME[mth], "cost": round(cost, 2), "term": " / ".join(terms)}
+    total = round(sum(i["price"] * i["qty"] for i in items) + (ship["cost"] if ship else 0), 2)
     now = int(time.time())
-    o = {"id": str(_next_seq()), "tg_id": tg_id, "status": ST_NEW, "created": now, "items": items, "total": total, "name": name,
+    st0 = ST_PAY if ship else ST_NEW
+    o = {"id": str(_next_seq()), "tg_id": tg_id, "status": st0, "created": now, "items": items, "total": total, "name": name, "shipping": ship,
          "phone": phone, "address": address if receive == "delivery" else "", "receive": receive, "note": (body.get("note") or "")[:300],
-         "payMethod": body.get("payMethod") or "cod", "history": [[ST_NEW, now, "client"]]}
+         "payMethod": ("transfer" if ship else (body.get("payMethod") or "cod")), "history": [[st0, now, "client"]]}
     _stock(o, +1)
     save_order(o, new=True)
     threading.Thread(target=_after_create, args=(o["id"],), daemon=True).start()
@@ -455,7 +531,8 @@ def _after_create(oid):
     try:
         o = get_order(oid)
         reach = _refresh_client(o, resend=False)
-        _notify_new(o)
+        if o["status"] != ST_PAY:           # оплаты нет — админу заказ не уходит, пока клиент не пришлёт чек
+            _notify_new(o)
         o["botReachable"] = bool(reach)
         save_order(o)
     except Exception:
@@ -468,9 +545,11 @@ def _after_create(oid):
 
 def _public_order(o):
     return {"id": o["id"], "status": o["status"], "statusText": ST_NAME[o["status"]], "created": o["created"], "total": o["total"],
-            "items": [{k: i.get(k) for k in ("productId", "name", "price", "qty", "size", "color", "img")} for i in o["items"]],
+            "items": [{k: i.get(k) for k in ("productId", "name", "price", "qty", "size", "color", "img", "preorder", "unitPrice", "packQty")} for i in o["items"]],
             "address": o.get("address"), "receive": o.get("receive"), "history": o.get("history", []),
-            "canCancel": o["status"] == ST_NEW, "canConfirm": o["status"] in (ST_SENT, ST_NOGOT)}
+            "shipping": o.get("shipping"), "needsPay": o["status"] == ST_PAY, "paid": bool(o.get("paidAt")),
+            "botUrl": ("https://t.me/%s" % _X["bot_username"]()) if _X["bot_username"]() else "",
+            "canCancel": o["status"] == ST_PAY or (o["status"] == ST_NEW and not o.get("paidAt")), "canConfirm": o["status"] in (ST_SENT, ST_NOGOT)}
 
 
 def set_status(oid, new, by, reason=None):
@@ -480,12 +559,14 @@ def set_status(oid, new, by, reason=None):
         if not o:
             return False, "Заказ не найден"
         cur = o["status"]
-        ok = {ST_ACC: (ST_NEW,), ST_SENT: (ST_ACC, ST_NOGOT), ST_DONE: (ST_SENT, ST_NOGOT), ST_NOGOT: (ST_SENT, ST_NOGOT),
-              ST_CANCEL: (ST_NEW, ST_ACC)}.get(new, ())
+        ok = {ST_NEW: (ST_PAY,), ST_ACC: (ST_NEW,), ST_SENT: (ST_ACC, ST_NOGOT), ST_DONE: (ST_SENT, ST_NOGOT), ST_NOGOT: (ST_SENT, ST_NOGOT),
+              ST_CANCEL: (ST_PAY, ST_NEW, ST_ACC)}.get(new, ())
         if cur not in ok:
             return False, "Статус уже изменён: %s" % ST_NAME[cur]
         if new == ST_NOGOT and cur == ST_NOGOT:
             return False, "Вы уже сообщили, что не получили заказ"
+        if new == ST_CANCEL and by == "client" and o.get("paidAt"):
+            return False, "Заказ уже оплачен — для отмены свяжитесь с магазином"
         o["status"] = new
         o.setdefault("history", []).append([new, int(time.time()), by])
         if new == ST_CANCEL:
@@ -493,15 +574,21 @@ def set_status(oid, new, by, reason=None):
         save_order(o)
     if new == ST_CANCEL:
         _stock(o, -1)
+        if o.get("payMsg"):
+            _tg("deleteMessage", chat_id=o["tg_id"], message_id=o["payMsg"])
+            o["payMsg"] = None
     _refresh_client(o)
-    _refresh_admins(o)
+    if new == ST_NEW and cur == ST_PAY:     # чек получен: теперь заказ уходит админу (фото, цены, «Принят / Отказать»)
+        _notify_new(o)
+    else:
+        _refresh_admins(o)
     save_order(o)
     if new == ST_DONE:
         _alert_staff(o, "🎉 Клиент получил заказ №%s (%s)." % (o["id"], _X["esc"](o["name"])))
     if new == ST_NOGOT:
         _alert_staff(o, "⚠️ <b>Клиент не получил заказ №%s</b>\n👤 %s\n📞 %s\n📍 %s\nСвяжитесь с клиентом." % (
             o["id"], _X["esc"](o["name"]), _X["esc"](o["phone"]), _X["esc"](o.get("address") or "—")))
-    if new == ST_CANCEL and by == "client":
+    if new == ST_CANCEL and by == "client" and cur != ST_PAY:
         _alert_staff(o, "❌ Клиент отменил заказ №%s." % o["id"])
     return True, o
 
@@ -509,6 +596,45 @@ def set_status(oid, new, by, reason=None):
 def _alert_staff(o, text):
     for chat in _recipients(o):
         _X["say"](chat, text)
+
+
+def _pay_start(o, ans):
+    if o["status"] != ST_PAY:
+        return ans("Заказ уже оплачен или отменён", True)
+    ans("")
+    if o.get("payMsg"):
+        _tg("deleteMessage", chat_id=o["tg_id"], message_id=o["payMsg"])
+    r = _say(o["tg_id"], _pay_text(o), _kb([[("❌ Отменить заказ", "so:ccl:%s" % o["id"])]]))
+    o["payMsg"] = (r or {}).get("message_id") if r else None
+    o["payShown"] = True
+    save_order(o)
+
+
+def _receipt(chat, m):
+    """Клиент прислал чек (фото/файл) после нажатия «Оплатить». True — сообщение обработано."""
+    o = None
+    for r in _q("SELECT id FROM orders WHERE tg_id=? AND status=? ORDER BY created DESC", (chat, ST_PAY)):
+        x = get_order(r["id"])
+        if x and x.get("payShown"):
+            o = x
+            break
+    if not o:
+        return False
+    if o.get("payMsg"):                                 # сообщение с реквизитами удаляем
+        _tg("deleteMessage", chat_id=chat, message_id=o["payMsg"])
+        o["payMsg"] = None
+    o["paidAt"], o["receiptMsg"] = int(time.time()), m.get("message_id")
+    save_order(o)
+    ok, res = set_status(o["id"], ST_NEW, "client")
+    if not ok:
+        return True
+    for a in _recipients(res):
+        try:
+            _X["say"](a, "🧾 Чек об оплате заказа №%s" % res["id"])
+            _tg("copyMessage", chat_id=a, from_chat_id=chat, message_id=m.get("message_id"))
+        except Exception:
+            log.exception("receipt copy")
+    return True
 
 
 def callback(cb, arg):
@@ -520,7 +646,7 @@ def callback(cb, arg):
         return _fb_cb(cb, act, ans)
     if act in ("chl", "cha", "chd", "chx", "pba", "pby", "pbs"):
         return _channels_cb(cb, act, oid, ans)
-    if act in ("qs", "qc", "qn", "qy", "qx"):
+    if act in ("qs", "qc", "qn", "qy", "qx", "qh"):
         return _qo_cb(cb, act, oid, ans)
     o = get_order(oid)
     if not o:
@@ -533,6 +659,8 @@ def callback(cb, arg):
         return ans("Готово" if ok else res, not ok)
     if uid != o["tg_id"]:
         return ans("Это не ваш заказ", True)
+    if act == "pay":
+        return _pay_start(o, ans)
     cl = {"got": ST_DONE, "nog": ST_NOGOT, "ccl": ST_CANCEL}.get(act)
     if not cl:
         return ans("")
@@ -697,6 +825,8 @@ def _channels_cb(cb, act, arg, ans):
 
 def on_message(chat, m):
     """Ждём канал или firebaseConfig от админа. True — сообщение обработано."""
+    if (m.get("photo") or m.get("document")) and _receipt(chat, m):
+        return True
     if chat in FB_WAIT and chat in set(_X["admin_ids"]()):
         cfg = _parse_fb(m.get("text") or "")
         miss = [k for k in ("apiKey", "projectId", "appId") if not cfg.get(k)]
@@ -743,6 +873,14 @@ def on_message(chat, m):
     return True
 
 
+def _price_line(p):
+    """Строка цены для постов: для «под заказ» — цена 1 шт. и размер пачки."""
+    po = _preorder(p)
+    if po:
+        return "%s за 1 шт.\n📦 Под заказ из Москвы · пачка %d шт. = %s" % (_money(po["unit"]), po["pack"], _money(po["packPrice"]))
+    return _money(p.get("price") or 0)
+
+
 def post_to_channels(p):
     """Пост о новом товаре: главное фото, название, цена и две кнопки."""
     chs = get_channels()
@@ -752,9 +890,9 @@ def post_to_channels(p):
     pid = p["id"]
     done = 0
     view, order = _links(pid)
-    cap = "<b>%s</b>\n\n💰 %s" % (esc(p.get("name") or ""), _money(p.get("price") or 0))
+    cap = "<b>%s</b>\n\n💰 %s" % (esc(p.get("name") or ""), _price_line(p))
     try:
-        if p.get("oldPrice") and float(p["oldPrice"]) > float(p.get("price") or 0):
+        if not _preorder(p) and p.get("oldPrice") and float(p["oldPrice"]) > float(p.get("price") or 0):
             cap = "<b>%s</b>\n\n💰 <b>%s</b>  <s>%s</s>" % (esc(p.get("name") or ""), _money(p["price"]), _money(p["oldPrice"]))
     except Exception:
         pass
@@ -788,7 +926,7 @@ def notify_subscribers(p):
         return 0
     esc = _X["esc"]
     view, _o = _links(p["id"])
-    cap = "🆕 <b>Новинка!</b>\n\n<b>%s</b>\n\n💰 %s" % (esc(p.get("name") or ""), _money(p.get("price") or 0))
+    cap = "🆕 <b>Новинка!</b>\n\n<b>%s</b>\n\n💰 %s" % (esc(p.get("name") or ""), _price_line(p))
     markup = {"inline_keyboard": [[{"text": "👁 Посмотреть", "url": view}]]}
     img = (p.get("images") or [None])[0]
     photo = _photo_bytes({"img": img}) if isinstance(img, str) else None
@@ -883,6 +1021,12 @@ def publish_all(chat, ids=None):
 
 
 # ═════════════════════════ deep-link из канала: просмотр и заказ в боте ═════════════════════════
+def _ship_opts(p):
+    sh = ((p.get("preorder") or {}).get("ship")) or {}
+    return [(m, SHIP_NAME[m], float(sh[m]["price"]), sh[m].get("term") or "") for m in ("air", "truck")
+            if isinstance(sh.get(m), dict) and sh[m].get("price") is not None]
+
+
 def _qo_cancel(chat):
     QO.pop(chat, None)
 
@@ -912,13 +1056,14 @@ def deeplink(chat, user, arg):
     wa = lambda text, url: {"inline_keyboard": [[{"text": text, "web_app": {"url": url}}]]} if url.lower().startswith("https://") else None
     if kind == "p":
         mk = wa("🛍 Открыть в магазине", "%s/?product=%s" % (site, pid)) if site else None
-        return _say(chat, "<b>%s</b>\n💰 %s" % (_X["esc"](p.get("name") or ""), _money(p.get("price") or 0)), mk)
+        return _say(chat, "<b>%s</b>\n💰 %s" % (_X["esc"](p.get("name") or ""), _price_line(p)), mk)
     u = user_by_tg(chat)
     if not u:
         mk = wa("📝 Зарегистрироваться", site + "/?reg=1") if site else None
         return _say(chat, "Чтобы оформить заказ, сначала зарегистрируйтесь в магазине: нажмите кнопку, затем «Регистрация» → «Привязать аккаунт». После этого вернитесь и нажмите «Заказать» ещё раз." if mk
                     else "Чтобы оформить заказ, сначала зарегистрируйтесь в мини-приложении магазина.", mk)
-    QO[chat] = {"pid": pid, "size": None if p.get("sizes") else "", "color": None if p.get("colors") else "", "qty": None}
+    QO[chat] = {"pid": pid, "size": None if p.get("sizes") else "", "color": None if p.get("colors") else "", "qty": None,
+                "ship": None if _preorder(p) else ""}
     _qo_step(chat)
 
 
@@ -928,11 +1073,12 @@ def _qo_step(chat):
     if not st:
         return
     p = catalog_sync.get_product(st["pid"])
-    if not p or (p.get("stockQty") is not None and int(p.get("stockQty") or 0) < 1) or p.get("inStock") is False:
+    if not p or (not _preorder(p) and ((p.get("stockQty") is not None and int(p.get("stockQty") or 0) < 1) or p.get("inStock") is False)):
         QO.pop(chat, None)
         return _say(chat, "😔 Этого товара сейчас нет в наличии.")
     esc = _X["esc"]
-    head = "🛒 <b>%s</b> — %s\n" % (esc(p.get("name") or ""), _money(_price(p, st["size"] or None)))
+    po = _preorder(p)
+    head = "🛒 <b>%s</b> — %s\n" % (esc(p.get("name") or ""), (("пачка %d шт. = %s" % (po["pack"], _money(po["packPrice"]))) if po else _money(_price(p, st["size"] or None))))
     cancel = [{"text": "✖️ Отмена", "callback_data": "so:qx"}]
     if st["size"] is None:
         rows = [[{"text": str(z), "callback_data": "so:qs:%d" % i}] for i, z in enumerate(p["sizes"])]
@@ -940,14 +1086,24 @@ def _qo_step(chat):
     if st["color"] is None:
         rows = [[{"text": str(z), "callback_data": "so:qc:%d" % i}] for i, z in enumerate(p["colors"])]
         return _say(chat, head + "Выберите цвет:", {"inline_keyboard": rows + [cancel]})
+    if st.get("ship") is None:
+        opts = _ship_opts(p)
+        if not opts:
+            QO.pop(chat, None)
+            return _say(chat, "Для этого товара доставка пока не настроена. Напишите в магазин.")
+        rows = [[{"text": "%s %s — %s%s" % (SHIP_ICON[m], lb, _money(pr), (", " + tm) if tm else ""), "callback_data": "so:qh:%s" % m}] for m, lb, pr, tm in opts]
+        return _say(chat, head + "Выберите доставку (цена за 1 пачку):", {"inline_keyboard": rows + [cancel]})
     if st["qty"] is None:
-        mx = min(5, int(p["stockQty"])) if p.get("stockQty") is not None else 5
+        mx = 5 if po else (min(5, int(p["stockQty"])) if p.get("stockQty") is not None else 5)
         row = [{"text": str(n), "callback_data": "so:qn:%d" % n} for n in range(1, max(1, mx) + 1)]
-        return _say(chat, head + "Сколько штук?", {"inline_keyboard": [row, cancel]})
+        return _say(chat, head + ("Сколько пачек?" if po else "Сколько штук?"), {"inline_keyboard": [row, cancel]})
     u = user_by_tg(chat)
     var = ", ".join(x for x in (("размер " + st["size"]) if st["size"] else "", ("цвет " + st["color"]) if st["color"] else "") if x)
     total = _price(p, st["size"] or None) * st["qty"]
-    _say(chat, "🧾 <b>Проверьте заказ</b>\n\n%s%s ×%d\n💰 Итого: <b>%s</b>\n\n👤 %s\n📞 %s\n📍 %s\n\nДанные берутся из вашего профиля (изменить можно в мини-приложении)." % (
+    if st.get("ship"):
+        so_ = [x for x in _ship_opts(p) if x[0] == st["ship"]]
+        total += (so_[0][2] * st["qty"]) if so_ else 0
+    _say(chat, "🧾 <b>Проверьте заказ</b>\n\n%s%s ×%d\n💰 Итого (с доставкой): <b>%s</b>\n\n👤 %s\n📞 %s\n📍 %s\n\nДанные берутся из вашего профиля (изменить можно в мини-приложении)." % (
         esc(p.get("name") or ""), (" (%s)" % esc(var)) if var else "", st["qty"], _money(total), esc(u["fio"] or ""), esc(u["phone"] or ""), esc(u["address"] or "—")),
         {"inline_keyboard": [[{"text": "✅ Подтвердить заказ", "callback_data": "so:qy"}], cancel]})
 
@@ -970,13 +1126,17 @@ def _qo_cb(cb, act, arg, ans):
             st["size"] = p["sizes"][int(arg)]
         elif act == "qc":
             st["color"] = p["colors"][int(arg)]
+        elif act == "qh":
+            if arg not in SHIP_NAME:
+                raise ValueError
+            st["ship"] = arg
         elif act == "qn":
             st["qty"] = max(1, min(99, int(arg)))
         elif act == "qy":
             if st["qty"] is None:
                 return ans("Выберите количество", True)
             code, res = create_order(chat, {"items": [{"productId": st["pid"], "qty": st["qty"], "size": st["size"] or None, "color": st["color"] or None}],
-                                            "receive": "delivery", "payMethod": "cod"})
+                                            "receive": "delivery", "payMethod": "cod", "shipMethod": st.get("ship") or None})
             QO.pop(chat, None)
             if res.get("ok"):
                 return ans("Заказ оформлен")      # статус «принят, ожидание» клиенту и карточку админу отправляет create_order
@@ -1079,6 +1239,17 @@ def handle(method, path, headers, raw):
         ids = body.get("ids") if isinstance(body.get("ids"), list) else None
         ok, res = publish_all(tg_id, [str(x) for x in ids] if ids else None)
         return (200, {"ok": True, "total": res}) if ok else (409, {"ok": False, "error": res})
+
+    if path in ("/api/admin/product", "/api/admin/product/delete"):   # форма «Новый товар / Изменить» в админке сайта
+        try:
+            import bot_tools as _bt
+        except Exception:
+            return 503, {"ok": False, "error": "Инструменты бота не загружены"}
+        if _limited("prod:%s" % tg_id, 60, 600):
+            return 429, {"ok": False, "error": "Слишком много запросов, подождите минуту"}
+        if path.endswith("/delete"):
+            return _bt.api_delete_product(tg_id, body.get("id"))
+        return _bt.api_save_product(tg_id, body)
 
     if not u:
         return 403, {"ok": False, "error": "Сначала привяжите аккаунт"}
