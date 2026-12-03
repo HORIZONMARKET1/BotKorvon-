@@ -1240,6 +1240,15 @@ def handle(method, path, headers, raw):
         ok, res = publish_all(tg_id, [str(x) for x in ids] if ids else None)
         return (200, {"ok": True, "total": res}) if ok else (409, {"ok": False, "error": res})
 
+    if path == "/api/admin/catalog":                 # каталоги и подкаталоги из приложения (только админ)
+        try:
+            import bot_tools as _bt
+        except Exception:
+            return 503, {"ok": False, "error": "Инструменты бота не загружены"}
+        if _limited("cat:%s" % tg_id, 60, 600):
+            return 429, {"ok": False, "error": "Слишком много запросов, подождите минуту"}
+        return _bt.api_catalog(tg_id, body)
+
     if path in ("/api/admin/product", "/api/admin/product/delete"):   # форма «Новый товар / Изменить» в админке сайта
         try:
             import bot_tools as _bt
