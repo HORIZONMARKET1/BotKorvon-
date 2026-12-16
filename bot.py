@@ -274,6 +274,8 @@ def pay_instruction(o):
 
 # ───────────── /start ─────────────
 def on_start(chat, user, arg):
+    if price_lists and arg and price_lists.on_start(chat, user, arg):   # ссылка-приглашение t.me/бот?start=ПРОМОКОД
+        return
     if arg == "reg" and shop_api:   # кнопка «Открыть Telegram» на сайте: регистрация клиента
         return shop_api.reg_start(chat, user)
     if arg[:2] in ("p_", "o_", "c_") and shop_api:   # «Посмотреть» / «Заказать» из канала; c_ — заказ гостя с сайта (привязка к чату)
@@ -376,6 +378,12 @@ def on_callback(cb):
         _edit_begin(cb)             # навигация по меню идёт в ОДНОМ сообщении
         try:
             return bot_tools.callback(cb, oid)
+        finally:
+            _edit_end()
+    if act == "pr" and price_lists:   # прайс-листы: «Показать ещё» — всем, управление — админу (проверяет сам модуль)
+        _edit_begin(cb)
+        try:
+            return price_lists.callback(cb, oid)
         finally:
             _edit_end()
     if act == "so" and shop_api:    # заказы магазина: Принят / Отправлено / Получил / Не получил (права проверяет shop_api)
@@ -1936,6 +1944,8 @@ def status_text(chat):
 def on_command(chat, cmd, text=""):
     if bot_tools and bot_tools.command(chat, cmd, text):
         return
+    if price_lists and price_lists.command(chat, cmd, text):
+        return
     if cmd in ("/subs", "/channels"):
         if chat not in admin_ids():
             return say(chat, "Только для администратора.")
@@ -1964,7 +1974,7 @@ def on_command(chat, cmd, text=""):
     if cmd == "/status":
         return say(chat, status_text(chat))
     if cmd == "/help":
-        return say(chat, HELP_TEXT + ("\n/subs — обязательные подписки: каналы, группы, боты (для админа)\n/catalog — проверка каталога (работает ли публикация на сайт), /catalog sync — опубликовать сейчас (для админа)\n/menu — меню: новая публикация товара, список товаров, каталоги, импорт резервной копии (админ и продавцы)" if chat in admin_ids() else ""))
+        return say(chat, HELP_TEXT + ("\n/subs — обязательные подписки: каналы, группы, боты (для админа)\n/catalog — проверка каталога (работает ли публикация на сайт), /catalog sync — опубликовать сейчас (для админа)\n/price — прайс-листы: загрузка и удаление (для админа)\n/menu — меню: новая публикация товара, список товаров, каталоги, импорт резервной копии (админ и продавцы)" if chat in admin_ids() else "\nНапишите название товара, например DDR5 16GB — подскажу цену из прайс-листов."))
     kref = db.collection("kycSessions").document(str(chat))
     if cmd == "/continue":
         ks = kref.get()
@@ -2011,14 +2021,20 @@ def handle(u):
         return on_command(chat, text.split()[0].split("@")[0].lower(), text)
     if shop_api and shop_api.on_message(chat, m):
         return
-    if bot_tools:
-        if bot_tools.active(chat) and bot_tools.on_message(chat, m):
+    if bot_tools and bot_tools.active(chat) and bot_tools.on_message(chat, m):
+        return
+    if price_lists:   # админ прислал прайс-лист (PDF/Excel/CSV/Word/TXT или фото с подписью «прайс»)
+        if m.get("document") and price_lists.on_document(chat, m):
             return
-        if m.get("document") and bot_tools.on_document(chat, m):
+        if m.get("photo") and price_lists.on_photo(chat, m):
             return
+    if bot_tools and m.get("document") and bot_tools.on_document(chat, m):
+        return
     ks = db.collection("kycSessions").document(str(chat)).get()
     if ks.exists and ks.to_dict().get("step") in KYC_ORDER:
         return kyc_message(m, ks.to_dict())
+    if text and price_lists and price_lists.on_text(chat, text, m.get("from")):   # «DDR5 16GB» → название и цена из прайс-листов
+        return
     if m.get("photo") or m.get("document"):
         return on_receipt(m)
     if text:
@@ -2027,10 +2043,11 @@ def handle(u):
 
 bot_tools = None
 shop_api = None
+price_lists = None
 
 
 def main():
-    global bot_tools, shop_api
+    global bot_tools, shop_api, price_lists
     tg("deleteWebhook")
     try:  # админ-инструменты: импорт копии, создание каталогов/товаров (bot_tools.py)
         import bot_tools as _bt
@@ -2041,6 +2058,12 @@ def main():
         bot_tools = _bt
     except Exception:
         log.exception("bot_tools не загружен")
+    try:  # прайс-листы: админ присылает файл, клиенты ищут цену по названию (price_lists.py)
+        import price_lists as _pl
+        _pl.init(db, tg, say, esc, admin_ids, TOKEN, notify_admins)
+        price_lists = _pl
+    except Exception:
+        log.exception("price_lists не загружен")
     try:  # клиенты и заказы магазина без Firebase: SQLite + резерв в приватный GitHub (shop_api.py)
         import shop_api as _sa
         _sa.init(tg, say, esc, admin_ids, TOKEN, notify_admins, db=db, bot_username=lambda: BOT_USERNAME)
