@@ -9,6 +9,8 @@
 
 Команды: /price (админ: панель прайс-листов; с текстом — поиск), кнопка «💰 Прайс-листы» в /menu.
 Наценка: к ценам в USD клиент видит закуп + ступенчатая надбавка (/markup; по умолчанию до 10$: +1, 10–50: +5, 50–100: +10, 100–500: +35, 500–1500: +50, от 1500: +80).
+Голос: пользователь с доступом присылает голосовое — бот сам распознаёт речь на сервере (офлайн-движок Vosk, без ключей и внешних сервисов; модель скачивается один раз)
+и ищет товар как по тексту. Если заданы GROQ_API_KEY / OPENAI_API_KEY — используется более точный Whisper.
 Доступ: админы и пользователи, активировавшие промокод (/promo: код на N человек; пользователь отправляет код боту или открывает ссылку t.me/бот?start=КОД).
 Курс: цена в сомони = цена USD × (официальный курс НБТ на сегодня + надбавка к курсу 0.05; /rate). Источник: nbt.tj, запасные — frankfurter (НБТ), open.er-api.
 Копия на GitHub: data/prices/<id>.json в ПРИВАТНОМ репозитории SHOP_REPO (токен SHOP_TOKEN или GH_TOKEN, ветка SHOP_BRANCH=main);
@@ -16,7 +18,7 @@
 Переменные: ANTHROPIC_API_KEY (необязательно: ИИ читает сканы, фото и «трудные» файлы), CURRENCY (валюта по умолчанию, TJS).
 Зависимости: pdfplumber, openpyxl, xlrd, python-docx (см. requirements.txt) — импортируются лениво.
 """
-import base64, csv, difflib, hashlib, io, json, logging, os, re, threading, time
+import base64, csv, difflib, hashlib, io, json, logging, os, re, shutil, subprocess, threading, time, zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
@@ -27,6 +29,9 @@ log = logging.getLogger("price_lists")
 C = {}                 # db, tg, say, esc, admin_ids, token, notify
 LISTS = {}             # list_id -> {"meta": {...}, "items": [...]}
 VOCAB = set()          # слова всех прайсов (для исправления опечаток)
+ALLTOK = set()         # все слова прайсов
+STT_HINT = [""]        # подсказка распознавателю речи: частые слова прайса
+PHON = {}              # «звуковой ключ» → латинские слова прайсов (кенон/канон → canon)
 LAST = {}              # chat -> {"res": [...], "i": сколько показано, "q": запрос}
 _LOCK = threading.RLock()
 _LOADED = {"ok": False, "err": ""}
@@ -43,6 +48,8 @@ EXT_CAPTION = ("json", "zip", "gz", "doc", "ods")   # эти форматы бе
 def init(db, tg, say, esc, admin_ids, token, notify):
     C.update(db=db, tg=tg, say=say, esc=esc, admin_ids=admin_ids, token=token, notify=notify)
     threading.Thread(target=load_all, name="price-load", daemon=True).start()
+    if stt_backend() == "vosk":
+        threading.Thread(target=vosk_prepare, name="vosk-prepare", daemon=True).start()
 
 
 def _say(chat, text, **kw):
@@ -1151,6 +1158,9 @@ def gh_sync():
 # ═════════════════════════ хранение (Firestore) ═════════════════════════
 def _norm(s):
     s = str(s or "").lower().replace("ё", "е")
+    s = re.sub(r"\b(гигабайт\w*|гиг\w*)\b", "gb", s)
+    s = re.sub(r"\b(терабайт\w*)\b", "tb", s)
+    s = re.sub(r"\b(мегабайт\w*)\b", "mb", s)
     s = re.sub(r"(?<=\d)\s*(гб|gb|g)\b", "gb", s)
     s = re.sub(r"(?<=\d)\s*(мб|mb)\b", "mb", s)
     s = re.sub(r"(?<=\d)\s*(тб|tb)\b", "tb", s)
@@ -1172,18 +1182,81 @@ def _prep(items, lid, lname):
     for it in items:
         key = _norm(it["n"] + " " + it.get("a", ""))
         it["_k"] = key
+        it["_c"] = key.replace(" ", "")
         it["_t"] = set(key.split())
         it["_l"] = lid
         it["_ln"] = lname
 
 
+_TR = {"а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e", "ж": "j", "з": "z", "и": "i", "й": "i", "к": "k", "л": "l",
+       "м": "m", "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f", "х": "h", "ц": "ts", "ч": "ch", "ш": "sh",
+       "щ": "sh", "ъ": "", "ы": "i", "ь": "", "э": "e", "ю": "u", "я": "a", "ў": "u", "қ": "k", "ғ": "g", "ӣ": "i", "ҳ": "h", "ҷ": "j", "ӯ": "u"}
+_SYN_GROUPS = [("принтер", "printer"), ("ноутбук", "laptop", "notebook"), ("монитор", "monitor"), ("мышь", "мышка", "mouse"),
+               ("клавиатура", "keyboard"), ("процессор", "processor", "cpu"), ("видеокарта", "gpu", "videocard"),
+               ("наушники", "headphones", "earphones"), ("телефон", "смартфон", "phone", "smartphone"), ("планшет", "tablet"),
+               ("колонка", "колонки", "speaker", "speakers"), ("роутер", "router"), ("сканер", "scanner"), ("картридж", "cartridge"),
+               ("кабель", "cable"), ("камера", "camera"), ("телевизор", "tv", "television"), ("зарядка", "зарядное", "charger"),
+               ("мфу", "mfp"), ("флешка", "flash", "usb")]
+_SYN = {w: g for g in _SYN_GROUPS for w in g}
+
+
+def _translit(s):
+    return "".join(_TR.get(ch, ch) for ch in s)
+
+
+def _pkey(s):
+    """Звуковой ключ слова: canon, kanon, кенон, канон → одно и то же (гласные сливаются, c/k, ph/f, w/v…)."""
+    s = s.lower().replace("ph", "f").replace("ck", "k").replace("q", "k").replace("x", "ks").replace("w", "v").replace("y", "i")
+    s = s.replace("ch", "h").replace("sh", "s").replace("kh", "h")
+    s = re.sub(r"c(?=[ei])", "s", s).replace("c", "k").replace("h", "k")       # Logitech = логитек, Huawei = хуавей
+    s = re.sub(r"[aeiou]+", "a", s)
+    return re.sub(r"(.)\1+", r"\1", s)
+
+
 def _rebuild_vocab():
-    v = set()
+    v, allt, ph, cnt = set(), set(), {}, {}
     for L in LISTS.values():
         for it in L["items"]:
-            v.update(t for t in it["_t"] if len(t) >= 4 and not t.isdigit())
+            for t in it["_t"]:
+                if len(t) >= 3 and t.isalpha() and t.isascii():
+                    cnt[t] = cnt.get(t, 0) + 1
+                if t in allt:
+                    continue
+                allt.add(t)
+                if len(t) >= 4 and not t.isdigit():
+                    v.add(t)
+                if re.fullmatch(r"[a-z]{2,}", t):
+                    ph.setdefault(_pkey(t), set()).add(t)
     VOCAB.clear()
     VOCAB.update(v)
+    ALLTOK.clear()
+    ALLTOK.update(allt)
+    PHON.clear()
+    PHON.update(ph)
+    top = sorted(cnt, key=lambda w: -cnt[w])[:45]
+    STT_HINT[0] = (", ".join(w.capitalize() if len(w) > 3 else w.upper() for w in top))[:420]
+
+
+def _phon(word):
+    return sorted(PHON.get(_pkey(word), ()))[:8]
+
+
+def _expand(tokens):
+    """Слова запроса → варианты написания: «кенон» → (кенон, canon), «принтер» → (принтер, printer), «мф3010» → (мф3010, mf3010)."""
+    out = []
+    for t in tokens:
+        alts = list(_SYN.get(t, ()))
+        if re.search(r"[а-яқғӣҳҷӯў]", t):
+            tl = _translit(t)
+            if re.search(r"\d", t):
+                alts.append(tl)
+            elif t not in ALLTOK:
+                alts += _phon(tl)
+        elif re.fullmatch(r"[a-z]{3,}", t) and t not in ALLTOK and not any(x.startswith(t) for x in ALLTOK):
+            alts += _phon(t)
+        alts = [a for a in dict.fromkeys(alts) if a != t]
+        out.append((t,) + tuple(alts) if alts else t)
+    return out
 
 
 def load_all():
@@ -1273,16 +1346,35 @@ def delete_list(lid):
 
 
 # ═════════════════════════ поиск ═════════════════════════
+def _digit_in(q, x):
+    """Число q внутри модели x: 3010 → mf3010, 16 → 16gb (по краям только буквы)."""
+    i = x.find(q)
+    while i >= 0:
+        a, b = x[:i], x[i + len(q):]
+        if (not a or a.isalpha()) and (not b or b.isalpha()):
+            return True
+        i = x.find(q, i + 1)
+    return False
+
+
 def _tok_match(q, it):
-    """Подходит ли слово запроса q к позиции. Возвращает 2 (точное), 1 (по началу/части) или 0."""
+    """Подходит ли слово запроса q (или кортеж вариантов написания) к позиции. 2 — точное, 1 — по части слова, 0 — нет."""
+    if isinstance(q, tuple):
+        return max(_tok_match(a, it) for a in q)
     t = it["_t"]
     if q in t:
         return 2
     if q.isdigit():
-        return 1 if any(x.startswith(q) and x[len(q):].isalpha() for x in t) else 0
+        if len(q) < 3:
+            return 1 if any(x.startswith(q) and x[len(q):].isalpha() for x in t) else 0
+        return 1 if any(_digit_in(q, x) for x in t) else 0
     if len(q) >= 3 and any(x.startswith(q) for x in t):
         return 1
+    if len(q) == 2 and q.isalpha() and any(x.startswith(q) and x[2:3].isdigit() for x in t):      # «mf» → mf3010
+        return 1
     if len(q) >= 4 and q in it["_k"]:
+        return 1
+    if len(q) >= 5 and re.search(r"\d", q) and q in it["_c"]:                                       # «mf3010» ↔ «MF 3010»
         return 1
     return 0
 
@@ -1334,8 +1426,8 @@ def _spec_dist(specs, it):
 
 def _alternatives(tokens):
     """Точного товара нет → позиции той же серии (все «смысловые» слова запроса: ddr5, бренд, модель), ближайшие по характеристикам первыми."""
-    core = [t for t in tokens if not _SPEC.match(t)]
-    specs = [t for t in tokens if _SPEC.match(t)]
+    core = [t for t in tokens if isinstance(t, tuple) or not _SPEC.match(t)]
+    specs = [t for t in tokens if isinstance(t, str) and _SPEC.match(t)]
     if not core:
         return []
     allow = 0 if len(core) == 1 else 1
@@ -1360,22 +1452,23 @@ def search(query):
     tokens = _norm(query).split()
     if not tokens:
         return [], None, "exact"
-    res = _run(tokens)
+    ex = _expand(tokens)
+    res = _run(ex)
     if res:
         return res, None, "exact"
     fixed, changed = [], False
     for t in tokens:
-        if t.isdigit() or len(t) < 4 or t in VOCAB:
+        if t.isdigit() or len(t) < 4 or t in VOCAB or t in _SYN or re.search(r"[а-я]", t):
             fixed.append(t)
             continue
         m = difflib.get_close_matches(t, list(VOCAB), n=1, cutoff=0.8)
         fixed.append(m[0] if m else t)
         changed = changed or bool(m)
     if changed:
-        res = _run(fixed)
+        res = _run(_expand(fixed))
         if res:
             return res, "Возможно, вы имели в виду: <b>%s</b>" % _esc(" ".join(fixed)), "exact"
-    return _alternatives(tokens), None, "alt"
+    return _alternatives(ex), None, "alt"
 
 
 def _price_text(it, admin=False):
@@ -1489,6 +1582,274 @@ def _answer(chat, text):
     msg, kb = _results_msg(chat, q, res, note, 0, kind)
     _say(chat, msg, **({"reply_markup": kb} if kb else {}))
     return True
+
+
+# ═════════════════════════ голосовые сообщения ═════════════════════════
+_D_RU = {"ноль": "0", "нуль": "0", "один": "1", "одна": "1", "два": "2", "две": "2", "три": "3", "четыре": "4", "пять": "5", "шесть": "6", "семь": "7", "восемь": "8", "девять": "9"}
+_D_EN = {"zero": "0", "oh": "0", "one": "1", "two": "2", "three": "3", "four": "4", "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9"}
+_L_RU = {"эм": "m", "эф": "f", "эс": "s", "эй": "a", "би": "b", "си": "c", "ди": "d", "джи": "g", "эйч": "h", "джей": "j", "кей": "k", "эл": "l", "эн": "n",
+         "пи": "p", "ар": "r", "ти": "t", "ви": "v", "икс": "x", "зед": "z", "зет": "z"}
+_TEENS = {"десять": 10, "одиннадцать": 11, "двенадцать": 12, "тринадцать": 13, "четырнадцать": 14, "пятнадцать": 15, "шестнадцать": 16,
+          "семнадцать": 17, "восемнадцать": 18, "девятнадцать": 19}
+_TENS = {"двадцать": 20, "тридцать": 30, "сорок": 40, "пятьдесят": 50, "шестьдесят": 60, "семьдесят": 70, "восемьдесят": 80, "девяносто": 90}
+_HUND = {"сто": 100, "двести": 200, "триста": 300, "четыреста": 400, "пятьсот": 500, "шестьсот": 600, "семьсот": 700, "восемьсот": 800, "девятьсот": 900}
+_THOU = ("тысяча", "тысячи", "тысяч")
+_BIG = set(_TEENS) | set(_TENS) | set(_HUND) | set(_THOU)
+_STT_BAD = re.compile(r"субтитр|продолжение следует|спасибо за просмотр|thanks for watching|amara\.org|подписывайтесь", re.I)
+
+
+def _cat(w):
+    if w in _D_RU:
+        return "Z" if _D_RU[w] == "0" else "U"
+    if w in _TEENS:
+        return "T"
+    if w in _TENS:
+        return "D"
+    if w in _HUND:
+        return "H"
+    return "K" if w in _THOU else None
+
+
+def _val(w):
+    return int(_D_RU.get(w) or _TEENS.get(w) or _TENS.get(w) or _HUND.get(w) or 0)
+
+
+def _say_numbers(words):
+    """Числа словами по-русски → список чисел: «пять шестнадцать» → [5, 16], «три тысячи десять» → [3010], «сто двадцать восемь» → [128]."""
+    nums, total, grp, last = [], 0, 0, None
+    for w in words:
+        c = _cat(w)
+        if c == "K":
+            total += (grp or 1) * 1000
+            grp, last = 0, "K"
+            continue
+        ok = last in (None, "K") or (last == "H" and c in ("D", "T", "U")) or (last == "D" and c == "U")
+        if not ok:
+            nums.append(total + grp)
+            total = grp = 0
+        grp += _val(w)
+        last = c
+    nums.append(total + grp)
+    return nums
+
+
+def spoken_fix(text):
+    """Сказанное словами → как пишут: «эм эф три ноль один ноль» → «mf3010», «три тысячи десять» → «3010», «шестнадцать» → «16».
+    Обычные слова и числа (DDR5 16GB, «ddr 4 8 gb») не трогает."""
+    toks = re.sub(r"[,.!?;:«»\"“”]+", " ", text).split()
+    out, run = [], []
+
+    def flush():
+        low = [t.lower() for t in run]
+        k = 0
+        while k < len(low) and low[k] in _L_RU:
+            k += 1
+        letters = "".join(_L_RU[w] for w in low[:k])
+        rest = low[k:]
+        if rest and all(w in _D_RU or w in _BIG for w in rest):
+            if any(w in _BIG for w in rest):
+                nums = [str(n) for n in _say_numbers(rest)]
+            elif len(rest) >= 3 or any(_D_RU[w] == "0" for w in rest):     # «три ноль один ноль» — цифра за цифрой
+                nums = ["".join(_D_RU[w] for w in rest)]
+            else:                                                            # «пять восемь» — два отдельных числа (ddr5, 8gb)
+                nums = [_D_RU[w] for w in rest]
+            nums[0] = letters + nums[0]
+            out.extend(nums)
+        else:
+            words = [t for t in run if t.lower() in _D_RU or t.lower() in _D_EN or t.lower() in _L_RU]
+            lit = len(run) >= 3 and all(re.fullmatch(r"\d", t) for t in run)
+            if (len(run) >= 2 and len(words) >= 2) or lit:
+                out.append("".join(_D_RU.get(t.lower()) or _D_EN.get(t.lower()) or _L_RU.get(t.lower()) or t for t in run))
+            else:
+                out.extend(run)
+        run.clear()
+    for t in toks:
+        tl = t.lower()
+        if tl in _D_RU or tl in _D_EN or tl in _L_RU or tl in _BIG or re.fullmatch(r"\d", t):
+            run.append(t)
+        else:
+            flush()
+            out.append(t)
+    flush()
+    return " ".join(out)
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+VOSK_URL = (os.environ.get("VOSK_MODEL_URL") or "https://alphacephei.com/vosk/models/vosk-model-small-ru-0.22.zip").strip()
+_VOSK = {"model": None, "state": "", "err": "", "lock": threading.Lock()}
+
+
+class NotReady(Exception):
+    pass
+
+
+def vosk_available():
+    try:
+        import vosk  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _vosk_dir():
+    return (os.environ.get("VOSK_MODEL_PATH") or "").strip() or os.path.join(os.environ.get("DATA_DIR") or os.path.join(HERE, "data"), "vosk-model-ru")
+
+
+def vosk_prepare():
+    """Фон: скачать модель (один раз, ~45 МБ) и загрузить в память."""
+    with _VOSK["lock"]:
+        if _VOSK["state"] in ("downloading", "loading", "ready"):
+            return
+        _VOSK["state"] = "downloading"
+    try:
+        d = _vosk_dir()
+        if not os.path.isdir(os.path.join(d, "am")):
+            log.info("Vosk: скачиваю модель %s", VOSK_URL)
+            os.makedirs(os.path.dirname(d) or ".", exist_ok=True)
+            tmp = d + ".zip"
+            with requests.get(VOSK_URL, stream=True, timeout=120) as r:
+                r.raise_for_status()
+                with open(tmp, "wb") as f:
+                    for ch in r.iter_content(1 << 20):
+                        f.write(ch)
+            ex = d + ".extract"
+            shutil.rmtree(ex, ignore_errors=True)
+            with zipfile.ZipFile(tmp) as z:
+                z.extractall(ex)
+            inner = [os.path.join(ex, x) for x in os.listdir(ex) if os.path.isdir(os.path.join(ex, x))]
+            shutil.rmtree(d, ignore_errors=True)
+            shutil.move(inner[0] if inner else ex, d)
+            shutil.rmtree(ex, ignore_errors=True)
+            os.remove(tmp)
+        _VOSK["state"] = "loading"
+        from vosk import Model, SetLogLevel
+        SetLogLevel(-1)
+        _VOSK["model"] = Model(d)
+        _VOSK["state"] = "ready"
+        _VOSK["err"] = ""
+        log.info("Vosk: модель готова (%s)", d)
+    except Exception as e:
+        _VOSK["state"] = "error"
+        _VOSK["err"] = str(e)[:200]
+        log.exception("vosk prepare")
+
+
+def _decode_audio(raw):
+    """Telegram-голосовое (ogg/opus) → PCM 16 кГц моно 16 бит. Сначала ffmpeg (если есть), иначе soundfile+numpy."""
+    if shutil.which("ffmpeg"):
+        p = subprocess.run(["ffmpeg", "-v", "error", "-i", "pipe:0", "-f", "s16le", "-ac", "1", "-ar", "16000", "pipe:1"], input=raw, capture_output=True, timeout=60)
+        if p.returncode == 0 and p.stdout:
+            return p.stdout
+    import numpy as np
+    import soundfile as sf
+    data, sr = sf.read(io.BytesIO(raw), dtype="float32", always_2d=True)
+    mono = data.mean(axis=1)
+    if sr != 16000:
+        if sr % 16000 == 0:
+            f = sr // 16000
+            mono = mono[:len(mono) // f * f].reshape(-1, f).mean(axis=1)
+        else:
+            mono = np.interp(np.linspace(0, len(mono) - 1, int(len(mono) * 16000 / sr)), np.arange(len(mono)), mono)
+    return (np.clip(mono, -1, 1) * 32767).astype("int16").tobytes()
+
+
+def _vosk_transcribe(raw):
+    if _VOSK["state"] == "error":
+        raise RuntimeError("модель распознавания не загрузилась: " + _VOSK["err"])
+    if _VOSK["state"] != "ready":
+        threading.Thread(target=vosk_prepare, name="vosk-prepare", daemon=True).start()
+        raise NotReady()
+    from vosk import KaldiRecognizer
+    pcm = _decode_audio(raw)
+    rec = KaldiRecognizer(_VOSK["model"], 16000)
+    parts = []
+    for i in range(0, len(pcm), 8000):
+        if rec.AcceptWaveform(pcm[i:i + 8000]):
+            parts.append(json.loads(rec.Result()).get("text", ""))
+    parts.append(json.loads(rec.FinalResult()).get("text", ""))
+    return " ".join(p for p in parts if p).strip()
+
+
+def stt_backend():
+    """«cloud» — Whisper по ключу (точнее), «vosk» — распознавание на самом сервере без ключей, None — голос недоступен."""
+    if (os.environ.get("STT_ENGINE") or "").lower() != "vosk" and stt_config():
+        return "cloud"
+    return "vosk" if vosk_available() else None
+
+
+def stt_config():
+    g, o = os.environ.get("GROQ_API_KEY", "").strip(), os.environ.get("OPENAI_API_KEY", "").strip()
+    if g:
+        return "https://api.groq.com/openai/v1/audio/transcriptions", g, (os.environ.get("STT_MODEL") or "whisper-large-v3-turbo").strip()
+    if o:
+        return "https://api.openai.com/v1/audio/transcriptions", o, (os.environ.get("STT_MODEL") or "whisper-1").strip()
+    return None
+
+
+def transcribe(raw, filename="voice.ogg"):
+    if stt_backend() == "vosk":
+        return _vosk_transcribe(raw)
+    cfg = stt_config()
+    if not cfg:
+        raise RuntimeError("не задан GROQ_API_KEY / OPENAI_API_KEY")
+    url, key, model = cfg
+    data = {"model": model, "response_format": "json", "temperature": "0"}
+    if STT_HINT[0]:
+        data["prompt"] = "Названия товаров, бренды и модели: " + STT_HINT[0]
+    if os.environ.get("STT_LANG", "").strip():
+        data["language"] = os.environ["STT_LANG"].strip()
+    r = requests.post(url, headers={"Authorization": "Bearer " + key}, data=data, files={"file": (filename, raw, "audio/ogg")}, timeout=90)
+    if r.status_code != 200:
+        raise RuntimeError("распознавание: HTTP %s %s" % (r.status_code, r.text[:150]))
+    return (r.json().get("text") or "").strip()
+
+
+def on_voice(chat, m):
+    """Голосовое сообщение → текст → обычный поиск. True — обработали."""
+    v = m.get("voice") or m.get("audio") or {}
+    if not v.get("file_id"):
+        return False
+    if not m.get("voice") and (v.get("duration") or 0) > 90:       # длинные аудиофайлы (музыка и т.п.) — не наше
+        return False
+    if not has_access(chat):
+        with _LOCK:
+            have = any(L["items"] for L in LISTS.values())
+        if have:
+            _say(chat, "🔒 Прайс-цены доступны по промокоду.\nПолучите промокод у администратора и отправьте его мне сообщением.")
+            return True
+        return False
+    if not stt_backend():
+        _say(chat, ("🎙 Голосовые не включены: на сервере не установлен движок распознавания. Обновите <code>requirements.txt</code> (vosk, soundfile, numpy) и перезапустите бота — "
+                    "модель (~45 МБ) скачается сама. Либо задайте <code>GROQ_API_KEY</code>.\n\nА пока напишите название товара текстом."
+                    if _is_admin(chat) else "🎙 Пока не могу распознать голос — напишите название товара текстом, например <code>DDR5 16GB</code>."))
+        return True
+    if (v.get("duration") or 0) > 60:
+        _say(chat, "🎙 Сообщение слишком длинное. Скажите только название товара (до 1 минуты) или напишите текстом.")
+        return True
+    threading.Thread(target=_voice_job, args=(chat, v["file_id"]), name="price-voice", daemon=True).start()
+    return True
+
+
+def _voice_job(chat, file_id):
+    try:
+        try:
+            C["tg"]("sendChatAction", chat_id=chat, action="typing")
+        except Exception:
+            pass
+        raw = _download(file_id)
+        if not raw:
+            return _say(chat, "❌ Не удалось получить голосовое сообщение. Попробуйте ещё раз или напишите текстом.")
+        text = transcribe(raw)
+        text = spoken_fix(text).strip(" .,!?")
+        if len(text) < 2 or _STT_BAD.search(text):
+            return _say(chat, "🎙 Не расслышал. Повторите название товара ещё раз или напишите текстом.")
+        _say(chat, "🎙 Вы сказали: <b>%s</b>" % _esc(text))
+        if not _answer(chat, text):
+            _say(chat, "Прайс-листы пока не загружены.")
+    except NotReady:
+        _say(chat, "🎙 Модуль распознавания речи запускается (первый запуск — модель скачивается, 1–2 минуты). Повторите голосовое чуть позже или напишите название текстом.")
+    except Exception as e:
+        log.exception("voice")
+        _say(chat, "❌ Не получилось распознать голос: <code>%s</code>\nНапишите название товара текстом." % _esc(str(e)[:150]))
 
 
 # ═════════════════════════ загрузка админом ═════════════════════════
