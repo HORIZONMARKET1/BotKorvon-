@@ -1103,13 +1103,13 @@ def _warranty_contacts():
         d = (db.collection("settings").document("main").get().to_dict() or {}) if db else {}
     except Exception:
         d = {}
-    about, social = d.get("about") or {}, d.get("social") or {}
+    about = d.get("about") or {}
     for k in ("phone1", "phone2"):
         if about.get(k):
             lines.append("☏ " + str(about[k]))
-    for k, lbl in (("whatsapp", "WhatsApp"), ("telegram", "Telegram"), ("instagram", "Instagram")):
-        if social.get(k):
-            lines.append("◆ %s: %s" % (lbl, social[k]))
+    # контакты для талона фиксированные (как попросил владелец), не из настроек сайта
+    lines += ["◆ WhatsApp: +992 944442044", "◆ Telegram: +992 944442044",
+              "◆ Instagram: @korvontj.shop", "✉ Gmail: idievehson808@gmail.com"]
     return lines
 
 
@@ -1135,7 +1135,7 @@ def _wl_order_view(o):
     when = datetime.fromtimestamp(o["created"], TZ).strftime("%d.%m.%Y %H:%M")
     sent = ""
     if o.get("warrantySent"):
-        sent = "\n\n✅ Талон отправлен: %s" % datetime.fromtimestamp(o["warrantySent"], TZ).strftime("%d.%m.%Y %H:%M")
+        sent = "\n\n✅ Талон отправлен: %s · гарантия %s" % (datetime.fromtimestamp(o["warrantySent"], TZ).strftime("%d.%m.%Y %H:%M"), o.get("warrantyPeriod") or "1 год")
         if (o.get("warrantyBot") or {}).get("ok") is False:
             sent += "\n⚠️ В Telegram не ушёл: %s" % esc((o.get("warrantyBot") or {}).get("error") or "")
     text = ("<b>Заказ №%s</b> · %s\nКлиент: %s\nТелефон: %s\n\n<b>Покупки:</b>\n%s\n\n<b>Итого: %s</b>%s"
@@ -1162,9 +1162,21 @@ def _wl_pdf_order(o):
             "items": items, "total": o.get("total"), "createdAt": created}
 
 
-def _wl_send_warranty(chat, mid, o):
+def _wl_period_view(o):
+    oid = o["id"]
+    text = ("<b>Срок гарантии для заказа №%s</b>\n%s\n\nВыберите срок — после этого талон уйдёт клиенту в бот и в приложение."
+            % (oid, _X["esc"](o.get("name") or "")))
+    rows = [[("1 месяц", "so:wd:%s:1" % oid), ("3 месяца", "so:wd:%s:3" % oid)],
+            [("6 месяцев", "so:wd:%s:6" % oid), ("1 год", "so:wd:%s:12" % oid)],
+            [("⬅ К заказу", "so:wo:%s" % oid)]]
+    return text, _kb(rows)
+
+
+def _wl_send_warranty(chat, mid, o, months=12):
     """Талон: сборка PDF → отправка клиенту в Telegram → сохранение в заказе (виден в приложении). Проценты — по этапам."""
     oid = o["id"]
+    import warranty_pdf
+    _, short = warranty_pdf.period_label(months)
 
     def show(pct, text, markup=None):
         t = "%s · %d%%" % (text, pct)
@@ -1176,17 +1188,18 @@ def _wl_send_warranty(chat, mid, o):
     back = _kb([[("⬅ К заказам", "so:wl")], [("⬅ К заказу", "so:wo:%s" % oid)]])
     try:
         show(10, "⏳ Сборка талона…")
-        import warranty_pdf
-        pdf = warranty_pdf.build(_wl_pdf_order(o), _warranty_contacts())
+        pdf = warranty_pdf.build(_wl_pdf_order(o), _warranty_contacts(), months=months)
         show(60, "⏳ Талон собран, отправка клиенту…")
         now = int(time.time())
         o["warrantyPdf"] = base64.b64encode(pdf).decode()     # клиент откроет талон в своей истории заказов в приложении
         o["warrantyAt"] = now
+        o["warrantyMonths"] = int(months)
+        o["warrantyPeriod"] = short
         bot_ok, bot_err = False, ""
         if o.get("tg_id"):
             try:
                 r = requests.post("https://api.telegram.org/bot%s/sendDocument" % _X["token"],
-                                  data={"chat_id": o["tg_id"], "caption": "📄 Ваш гарантийный талон по заказу №%s — гарантия 1 год." % oid},
+                                  data={"chat_id": o["tg_id"], "caption": "📄 Ваш гарантийный талон по заказу №%s — гарантия %s." % (oid, short)},
                                   files={"document": ("Гарантийный талон KORVON.SHOP.pdf", pdf, "application/pdf")}, timeout=90)
                 try:
                     j = r.json()
@@ -1203,9 +1216,9 @@ def _wl_send_warranty(chat, mid, o):
         o["warrantySent"] = now
         save_order(o)
         if bot_ok:
-            show(100, "✅ Талон отправлен клиенту в бот и в приложение", back)
+            show(100, "✅ Талон (гарантия %s) отправлен клиенту в бот и в приложение" % short, back)
         else:
-            show(100, "✅ Талон сохранён в приложении клиента. В бот не отправлен: %s" % _X["esc"](bot_err), back)
+            show(100, "✅ Талон (гарантия %s) сохранён в приложении клиента. В бот не отправлен: %s" % (short, _X["esc"](bot_err)), back)
     except Exception as e:
         log.exception("warranty build/send")
         show(0, "⚠️ Талон не отправлен: %s" % _X["esc"](str(e)[:200]), back)
@@ -1224,17 +1237,24 @@ def _wl_cb(cb, act, oid, ans):
     if act == "wl":
         text, mk = _wl_list_view()
         return _tg("editMessageText", chat_id=chat, message_id=mid, text=text, parse_mode="HTML", reply_markup=mk) if mid else _say(chat, text, mk)
+    months = 12
+    if act == "wd":                      # oid = "<номер>:<месяцы>"
+        oid, _, m = oid.partition(":")
+        months = int(m or 12)
     o = get_order(oid)
     if not o:
         return ans("Заказ не найден", True)
     if act == "wo":
         text, mk = _wl_order_view(o)
         return _tg("editMessageText", chat_id=chat, message_id=mid, text=text, parse_mode="HTML", reply_markup=mk) if mid else _say(chat, text, mk)
-    if act == "wt":
+    if act == "wt":                      # сначала выбираем срок гарантии
+        text, mk = _wl_period_view(o)
+        return _tg("editMessageText", chat_id=chat, message_id=mid, text=text, parse_mode="HTML", reply_markup=mk) if mid else _say(chat, text, mk)
+    if act == "wd":
         if oid in WL_BUSY:
             return ans("Талон уже отправляется", True)
         WL_BUSY.add(oid)
-        return _wl_send_warranty(chat, mid, o)
+        return _wl_send_warranty(chat, mid, o, months=months)
 
 
 
@@ -1249,7 +1269,7 @@ def callback(cb, arg):
         return _channels_cb(cb, act, oid, ans)
     if act in ("qs", "qc", "qn", "qy", "qx", "qh"):
         return _qo_cb(cb, act, oid, ans)
-    if act in ("wl", "wo", "wt"):
+    if act in ("wl", "wo", "wt", "wd"):
         return _wl_cb(cb, act, oid, ans)
     o = get_order(oid)
     if not o:
