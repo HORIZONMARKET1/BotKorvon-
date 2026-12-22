@@ -2264,6 +2264,12 @@ def main():
         shop_api = _sa
     except Exception:
         log.exception("shop_api не загружен")
+        try:   # чтобы причина была видна в Telegram, а не только в логах хостинга
+            _tb = traceback.format_exc().strip().splitlines()
+            notify_admins("⚠️ Магазин (SQLite) не запустился, заказы не принимаются:\n<code>%s</code>" % esc("\n".join(_tb[-6:])[-900:]),
+                          key="shop_api_fail", every=0, icon="⚠️")
+        except Exception:
+            pass
     if wa is not None:
         try:
             wa.init(real_tg=tg_real, bot_token=TOKEN, handle=handle,
