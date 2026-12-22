@@ -54,7 +54,16 @@ def doc_number(order_id):
     return "№ %s-W" % str(order_id or "")[-6:].upper()
 
 
-def build(order, contacts, created_at=None):
+PERIODS = {1: ("1 (один) месяц", "1 месяц"), 3: ("3 (три) месяца", "3 месяца"),
+           6: ("6 (шесть) месяцев", "6 месяцев"), 12: ("1 (один) год", "1 год")}
+
+
+def period_label(months):
+    """(фраза для талона, короткая подпись для кнопок и подписи в Telegram)."""
+    return PERIODS.get(int(months or 12), PERIODS[12])
+
+
+def build(order, contacts, created_at=None, months=12):
     """order: {id, clientName, clientPhone, items:[{name, qty, price}], total}; contacts: [строки].
 
     Возвращает bytes PDF.
@@ -107,7 +116,7 @@ def build(order, contacts, created_at=None):
 
     story.append(Paragraph("ГАРАНТИЙНЫЙ ТАЛОН", title))
     story.append(Spacer(1, 3 * mm))
-    story.append(Paragraph("Гарантийный срок — 1 (один) год со дня получения товара", sub))
+    story.append(Paragraph("Гарантийный срок — %s со дня получения товара" % period_label(months)[0], sub))
     story.append(Spacer(1, 6 * mm))
 
     # три карточки: покупатель, телефон, дата заказа
@@ -145,7 +154,7 @@ def build(order, contacts, created_at=None):
     story += [summary, Spacer(1, 7 * mm)]
 
     story.append(Paragraph(
-        "Мы уверены в качестве нашей продукции и предоставляем <b>гарантию на 1 год</b> с момента получения товара. "
+        "Мы уверены в качестве нашей продукции и предоставляем <b>гарантию на %s</b> с момента получения товара. " % period_label(months)[0] +
         "Гарантия распространяется на производственные дефекты при условии соблюдения правил эксплуатации, "
         "целостности заводской комплектации и предъявления настоящего талона.", terms))
     story.append(Spacer(1, 10 * mm))
