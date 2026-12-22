@@ -629,7 +629,8 @@ def _public_order(o):
             "address": o.get("address"), "receive": o.get("receive"), "history": o.get("history", []),
             "shipping": o.get("shipping"), "installment": o.get("installment"), "creditStatus": o.get("creditStatus"), "needsPay": o["status"] == ST_PAY, "paid": bool(o.get("paidAt")),
             "botUrl": ("https://t.me/%s" % _X["bot_username"]()) if _X["bot_username"]() else "",
-            "canCancel": o["status"] == ST_PAY or (o["status"] == ST_NEW and not o.get("paidAt")), "canConfirm": o["status"] in (ST_SENT, ST_NOGOT)}
+            "canCancel": o["status"] == ST_PAY or (o["status"] == ST_NEW and not o.get("paidAt")), "canConfirm": o["status"] in (ST_SENT, ST_NOGOT),
+            "warranty": bool(o.get("warrantyPdf")), "warrantyAt": o.get("warrantyAt")}
 
 
 def set_status(oid, new, by, reason=None):
@@ -1904,14 +1905,12 @@ def handle(method, path, headers, raw):
                 out.append(pub)
         return 200, {"ok": True, "orders": out}
 
-    if path == "/api/admin/warranty":                # гарантийный талон (PDF, собран в мини-аппе) — админ отправляет клиенту в Telegram
+    if path == "/api/admin/warranty":                # гарантийный талон (PDF) — сохраняется в заказе (виден клиенту в приложении) и уходит в Telegram
         if tg_id not in set(_X["admin_ids"]()):
             return 403, {"ok": False, "error": "Только для администратора"}
         o = get_order(str(body.get("id") or ""))
         if not o:
             return 404, {"ok": False, "error": "Заказ не найден"}
-        if not o.get("tg_id"):
-            return 409, {"ok": False, "error": "Клиент ещё не привязал Telegram к заказу — талон отправить нельзя"}
         raw = str(body.get("pdf") or "")
         if "base64," in raw:
             raw = raw.split("base64,", 1)[1]
@@ -1921,19 +1920,38 @@ def handle(method, path, headers, raw):
             return 400, {"ok": False, "error": "Файл талона не прочитан"}
         if len(pdf) < 1000 or len(pdf) > 10_000_000:
             return 400, {"ok": False, "error": "Размер файла талона некорректный"}
-        try:
-            r = requests.post("https://api.telegram.org/bot%s/sendDocument" % _X["token"],
-                              data={"chat_id": o["tg_id"], "caption": "📄 Ваш гарантийный талон по заказу №%s — гарантия 1 год." % o["id"]},
-                              files={"document": ("Гарантийный талон KORVON.SHOP.pdf", pdf, "application/pdf")}, timeout=90)
-            ok = r.status_code == 200 and bool(r.json().get("ok"))
-        except Exception:
-            log.exception("warranty send")
-            ok = False
-        if not ok:
-            return 502, {"ok": False, "error": "Telegram не принял файл, попробуйте ещё раз"}
-        o["warrantySent"] = int(time.time())
+        now = int(time.time())
+        o["warrantyPdf"] = base64.b64encode(pdf).decode()   # клиент откроет талон в своей истории заказов
+        o["warrantyAt"] = now
+        bot_ok, bot_err = False, ""
+        if o.get("tg_id"):
+            try:
+                r = requests.post("https://api.telegram.org/bot%s/sendDocument" % _X["token"],
+                                  data={"chat_id": o["tg_id"], "caption": "📄 Ваш гарантийный талон по заказу №%s — гарантия 1 год." % o["id"]},
+                                  files={"document": ("Гарантийный талон KORVON.SHOP.pdf", pdf, "application/pdf")}, timeout=90)
+                try:
+                    j = r.json()
+                except Exception:
+                    j = {}
+                bot_ok = r.status_code == 200 and bool(j.get("ok"))
+                bot_err = "" if bot_ok else str(j.get("description") or ("Telegram: код %s" % r.status_code))
+            except Exception as e:
+                log.exception("warranty send")
+                bot_err = "нет связи с Telegram: %s" % str(e)[:160]
+        else:
+            bot_err = "клиент не привязал Telegram — талон доступен только в приложении"
+        o["warrantyBot"] = {"ok": bot_ok, "error": bot_err}
+        o["warrantySent"] = now
         save_order(o)
-        return 200, {"ok": True}
+        return 200, {"ok": True, "bot": bot_ok, "botError": bot_err, "app": True}
+
+    if path == "/api/order/warranty":                # клиент открывает свой талон в истории заказов
+        o = get_order(str(body.get("id") or ""))
+        if not o or o.get("tg_id") != tg_id:
+            return 404, {"ok": False, "error": "Заказ не найден"}
+        if not o.get("warrantyPdf"):
+            return 404, {"ok": False, "error": "Талон ещё не готов"}
+        return 200, {"ok": True, "pdf": "data:application/pdf;base64," + o["warrantyPdf"]}
 
     if path == "/api/orders":
         rows = _q("SELECT id FROM orders WHERE tg_id=? ORDER BY created DESC LIMIT 50", (tg_id,))
