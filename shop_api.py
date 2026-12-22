@@ -1810,7 +1810,9 @@ def handle(method, path, headers, raw):
             return _bt.api_delete_product(tg_id, body.get("id"))
         return _bt.api_save_product(tg_id, body)
 
-    if not u:
+    # админ работает в мини-аппе без записи в users: проверку прав делает сам маршрут (admin_ids)
+    is_admin_call = path.startswith("/api/admin/") and tg_id in set(_X["admin_ids"]())
+    if not u and not is_admin_call:
         return 403, {"ok": False, "error": "Сначала привяжите аккаунт"}
 
     if path == "/api/profile":
